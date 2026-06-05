@@ -7,8 +7,14 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("Settings")
-                    .font(.system(size: 28, weight: .bold))
+                HStack(spacing: 16) {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 40, height: 40)
+                    Text("Settings")
+                        .font(.system(size: 28, weight: .bold))
+                }
                     .padding(.bottom, 8)
 
                 SectionCard(title: "Alerts", icon: "bell.badge.fill") {
@@ -174,12 +180,21 @@ struct SettingsView: View {
                     .controlSize(.large)
             }
             
+            Toggle("Remember API Key", isOn: $settings.saveApiKey)
+                .font(.system(size: 13, weight: .medium))
+
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "info.circle")
                     .foregroundColor(.blue)
-                Text("Your API key is stored locally in your keychain and is only used to communicate with Anthropic's Claude API for file analysis.")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                if settings.saveApiKey {
+                    Text("Your API key is stored securely in the encrypted macOS Keychain and used only for file analysis.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("Your API key is only kept in temporary memory and will be erased when you close the app.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
             }
             
             Link(destination: URL(string: "https://console.anthropic.com/")!) {

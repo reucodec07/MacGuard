@@ -42,9 +42,10 @@ struct MenuBarView: View {
 
     private var header: some View {
         HStack {
-            Image(systemName: "shield.lefthalf.filled")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundColor(.accentColor)
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 22, height: 22)
             
             Text("MacGuard")
                 .font(.system(size: 14, weight: .bold))

@@ -31,8 +31,23 @@ class SettingsManager: ObservableObject {
     }
 
     // AI
+    @Published var saveApiKey: Bool {
+        didSet {
+            defaults.set(saveApiKey, forKey: "saveApiKey")
+            if saveApiKey {
+                try? KeychainItem(service: "MacGuard", account: "anthropic-key").saveItem(anthropicApiKey)
+            } else {
+                try? KeychainItem(service: "MacGuard", account: "anthropic-key").deleteItem()
+            }
+        }
+    }
+
     @Published var anthropicApiKey: String {
-        didSet { defaults.set(anthropicApiKey, forKey: "anthropicApiKey") }
+        didSet { 
+            if saveApiKey {
+                try? KeychainItem(service: "MacGuard", account: "anthropic-key").saveItem(anthropicApiKey)
+            }
+        }
     }
 
     private init() {
@@ -43,6 +58,20 @@ class SettingsManager: ObservableObject {
         ramAlertThreshold  = defaults.object(forKey: "ramAlertThreshold")  as? Double ?? 500.0
         let raw            = defaults.string(forKey: "sortMode") ?? SortMode.cpu.rawValue
         sortMode           = SortMode(rawValue: raw) ?? .cpu
-        anthropicApiKey    = defaults.string(forKey: "anthropicApiKey") ?? ""
+        
+        let shouldSave = defaults.object(forKey: "saveApiKey") as? Bool ?? true
+        saveApiKey = shouldSave
+        
+        if shouldSave {
+            anthropicApiKey = (try? KeychainItem(service: "MacGuard", account: "anthropic-key").readItem()) ?? ""
+        } else {
+            anthropicApiKey = ""
+            try? KeychainItem(service: "MacGuard", account: "anthropic-key").deleteItem()
+        }
+        
+        // Remove the old insecure default if it exists
+        if defaults.string(forKey: "anthropicApiKey") != nil {
+            defaults.removeObject(forKey: "anthropicApiKey")
+        }
     }
 }
