@@ -9,9 +9,6 @@ struct MenuBarView: View {
         self.monitor = monitor
     }
     
-    var totalCPU: Double { monitor.allProcesses.reduce(0) { $0 + $1.cpuPercent } }
-    var totalRAM: Double { monitor.allProcesses.reduce(0) { $0 + $1.memoryMB } }
-    
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -29,13 +26,8 @@ struct MenuBarView: View {
         }
         .frame(width: 320, height: 480)
         .background(.ultraThinMaterial)
-        .onAppear {
-            monitor.setForeground()
-            monitor.refresh()
-        }
-        .onDisappear {
-            monitor.setBackground()
-        }
+        // Fast polling is switched on by MenuBarController while the popover is visible.
+        .onAppear { monitor.refresh() }
     }
 
     // MARK: - Components
@@ -80,18 +72,18 @@ struct MenuBarView: View {
         HStack(spacing: 12) {
             StatCard(
                 title: "CPU",
-                value: String(format: "%.1f%%", totalCPU),
+                value: String(format: "%.0f%%", monitor.system.cpuPercent),
                 icon: "cpu",
                 color: .blue,
-                history: monitor.allProcesses.prefix(1).first.map { monitor.cpuTrend(for: $0) } ?? []
+                history: monitor.systemCPUHistory
             )
             
             StatCard(
                 title: "RAM",
-                value: totalRAM >= 1024 ? String(format: "%.1f GB", totalRAM/1024) : String(format: "%.0f MB", totalRAM),
+                value: String(format: "%.1f GB", monitor.system.memoryUsedGB),
                 icon: "memorychip",
                 color: .purple,
-                history: monitor.allProcesses.prefix(1).first.map { monitor.ramTrend(for: $0) } ?? []
+                history: monitor.systemMemoryHistory
             )
         }
     }
@@ -104,9 +96,9 @@ struct MenuBarView: View {
                     .foregroundColor(.secondary)
                 Spacer()
                 Menu {
-                    Button("Sort by CPU") { monitor.sortMode = .cpu }
-                    Button("Sort by RAM") { monitor.sortMode = .memory }
-                    Button("Sort by Threads") { monitor.sortMode = .threads }
+                    Button("Sort by CPU") { monitor.sortMode = .cpu; monitor.refresh() }
+                    Button("Sort by RAM") { monitor.sortMode = .memory; monitor.refresh() }
+                    Button("Sort by Threads") { monitor.sortMode = .threads; monitor.refresh() }
                 } label: {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .font(.system(size: 12))
@@ -177,6 +169,12 @@ struct StatCard: View {
             
             Text(value)
                 .font(.system(size: 18, weight: .bold, design: .monospaced))
+
+            if history.count >= 2 {
+                SparklineView(data: history, color: color, lineWidth: 1, showFill: false)
+                    .frame(height: 16)
+                    .opacity(0.6)
+            }
         }
         .padding(12)
         .background(.regularMaterial)
@@ -214,15 +212,16 @@ struct ProcessRow: View {
             
             Spacer()
             
-            if isHovered {
+            if isHovered && proc.isOwnedByCurrentUser {
                 Button {
-                    ProcessMonitor.shared.forceKillProcess(proc)
+                    ProcessMonitor.shared.quitProcess(proc)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(.red.opacity(0.7))
                         .font(.system(size: 14))
                 }
                 .buttonStyle(.plain)
+                .help("Quit \(proc.name)")
             } else {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(String(format: "%.1f%%", proc.cpuPercent))

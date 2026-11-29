@@ -50,7 +50,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Automatically kill processes exceeding CPU threshold")
                         .font(.system(size: 13, weight: .medium))
-                    Text("MacGuard will send SIGTERM to any process that exceeds the threshold below.")
+                    Text("A process that stays above the threshold for 3 checks in a row is asked to quit (SIGTERM). Only if it keeps going is it force-killed. System and developer tools are never touched.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -86,6 +86,16 @@ struct SettingsView: View {
 
     private var notificationsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if !NotificationManager.shared.isAvailable {
+                BannerView(
+                    title: "Alerts need the packaged app",
+                    subtitle: "Run MacGuard.app (built with scripts/build_app.sh). A bare binary has no bundle ID, so macOS can't deliver notifications.",
+                    style: .info,
+                    actionLabel: nil,
+                    action: nil
+                )
+            }
+
             Toggle("Enable CPU and RAM alerts", isOn: Binding(
                 get: { settings.notificationsEnabled },
                 set: { enabled in

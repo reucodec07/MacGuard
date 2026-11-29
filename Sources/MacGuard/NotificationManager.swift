@@ -1,14 +1,31 @@
 import Foundation
 import UserNotifications
 
+/// By default macOS does not show a banner while the posting app is frontmost — and MacGuard is
+/// frontmost whenever its window is open — so alerts silently vanished. This delegate opts in.
+private final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+}
+
 class NotificationManager: ObservableObject {
     static let shared = NotificationManager()
 
+    private let presenter = NotificationPresenter()
+
+    /// Notifications need a real app bundle (a bare `swift run` binary has no bundle identifier and
+    /// UNUserNotificationCenter would crash). `scripts/build_app.sh` produces one.
+    var isAvailable: Bool { Bundle.main.bundleIdentifier != nil }
+
     // Lazily resolved — never touched until app is fully launched
     private var center: UNUserNotificationCenter? {
-        // Crashes if called without a valid bundle identifier
-        guard Bundle.main.bundleIdentifier != nil else { return nil }
-        return UNUserNotificationCenter.current()
+        guard isAvailable else { return nil }
+        let c = UNUserNotificationCenter.current()
+        if c.delegate == nil { c.delegate = presenter }
+        return c
     }
 
     private var lastNotified: [String: Date] = [:]
@@ -16,7 +33,10 @@ class NotificationManager: ObservableObject {
     private init() {}
 
     func requestPermission() {
-        guard let c = center else { return }
+        guard let c = center else {
+            DispatchQueue.main.async { SettingsManager.shared.notificationsEnabled = false }
+            return
+        }
         c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             DispatchQueue.main.async {
                 SettingsManager.shared.notificationsEnabled = granted

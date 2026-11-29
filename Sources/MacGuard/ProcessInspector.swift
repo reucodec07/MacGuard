@@ -4,83 +4,102 @@ struct ProcessInspector: View {
     let process: AppProcess
     let cpuHistory: [Double]
     let ramHistory: [Double]
-    
+
+    // InspectorPane already provides the scroll view and padding.
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                // Header
-                HStack(spacing: 16) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(Color.primary.opacity(0.05))
-                            .frame(width: 48, height: 48)
-                        Text(String(process.name.prefix(1)).uppercased())
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(process.name)
-                            .font(.system(size: 18, weight: .bold))
-                        Text("PID: \(process.pid)")
-                            .font(.system(size: 13))
-                            .foregroundColor(.secondary)
-                    }
+        VStack(alignment: .leading, spacing: 24) {
+            // Header
+            HStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.primary.opacity(0.05))
+                        .frame(width: 48, height: 48)
+                    Text(String(process.name.prefix(1)).uppercased())
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(.secondary)
                 }
-                
-                Divider()
-                
-                // Metrics
-                VStack(spacing: 16) {
-                    MetricRow(
-                        label: "CPU Usage",
-                        value: String(format: "%.1f%%", process.cpuPercent),
-                        color: .blue,
-                        history: cpuHistory
-                    )
-                    
-                    MetricRow(
-                        label: "Memory",
-                        value: process.memoryMB >= 1024 ? String(format: "%.2f GB", process.memoryMB / 1024) : String(format: "%.0f MB", process.memoryMB),
-                        color: .purple,
-                        history: ramHistory
-                    )
-                }
-                
-                Divider()
-                
-                // Details
-                VStack(alignment: .leading, spacing: 12) {
-                    DetailItem(label: "User", value: process.user)
-                    DetailItem(label: "Threads", value: "\(process.threads)")
-                    DetailItem(label: "Status", value: "Running")
-                }
-                
-                Spacer(minLength: 40)
-                
-                // Actions
-                VStack(spacing: 12) {
-                    Button(action: {
-                        ProcessMonitor.shared.quitProcess(process)
-                    }) {
-                        Label("Quit Process", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    
-                    Button(action: {
-                        ProcessMonitor.shared.forceKillProcess(process)
-                    }) {
-                        Label("Force Kill", systemImage: "bolt.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .tint(.red)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(process.name)
+                        .font(.system(size: 18, weight: .bold))
+                        .lineLimit(2)
+                    Text("PID: \(process.pid)")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
                 }
             }
-            .padding(24)
+
+            Divider()
+
+            // Metrics
+            VStack(spacing: 16) {
+                MetricRow(
+                    label: "CPU Usage",
+                    value: String(format: "%.1f%%", process.cpuPercent),
+                    color: .blue,
+                    history: cpuHistory
+                )
+
+                MetricRow(
+                    label: "Memory",
+                    value: process.memoryMB >= 1024 ? String(format: "%.2f GB", process.memoryMB / 1024) : String(format: "%.0f MB", process.memoryMB),
+                    color: .purple,
+                    history: ramHistory
+                )
+            }
+
+            Divider()
+
+            // Details
+            VStack(alignment: .leading, spacing: 12) {
+                DetailItem(label: "User", value: process.user)
+                DetailItem(label: "Threads", value: "\(process.threads)")
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Path")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                    Text(process.path)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Spacer(minLength: 24)
+
+            // Actions
+            VStack(spacing: 12) {
+                if !process.isOwnedByCurrentUser {
+                    Text("Owned by \(process.user). macOS only lets you stop your own processes.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Button(action: {
+                    ProcessMonitor.shared.quitProcess(process)
+                }) {
+                    Label("Quit Process", systemImage: "xmark.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(!process.isOwnedByCurrentUser)
+                .help("Ask the process to quit (SIGTERM)")
+
+                Button(action: {
+                    ProcessMonitor.shared.forceKillProcess(process)
+                }) {
+                    Label("Force Kill", systemImage: "bolt.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(.red)
+                .disabled(!process.isOwnedByCurrentUser)
+                .help("Kill immediately without letting it save (SIGKILL)")
+            }
         }
     }
 }
@@ -90,7 +109,7 @@ private struct MetricRow: View {
     let value: String
     let color: Color
     let history: [Double]
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -102,7 +121,7 @@ private struct MetricRow: View {
                     .font(.system(size: 16, weight: .bold, design: .monospaced))
                     .foregroundColor(color)
             }
-            
+
             SparklineView(data: history, color: color, lineWidth: 2, showFill: true)
                 .frame(height: 60)
                 .background(Color.primary.opacity(0.03))
@@ -114,7 +133,7 @@ private struct MetricRow: View {
 private struct DetailItem: View {
     let label: String
     let value: String
-    
+
     var body: some View {
         HStack {
             Text(label)
