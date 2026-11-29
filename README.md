@@ -328,7 +328,7 @@ scripts/portable_check.sh       # Foundation-only logic: parsers, safety gates, 
 | APFS snapshots | Deleted files remain recoverable until snapshot expires — user warned |
 | Local Items keychain | Not accessible via any API without user-facing auth prompt |
 | Administrator scripts | `osascript` escalation is not App Sandbox-safe — see Technical Decisions above |
-| App icon | Drawn at runtime (Dock / About); the `.app` has no `.icns`, so Finder shows a generic icon |
+| App icon | `Resources/AppIcon.png` is the master (regenerate with `scripts/make_icon_master.py`); `build_app.sh` turns it into the `.icns` |
 | Window at startup | Opens when you launch MacGuard; skipped automatically when macOS starts it at login (Settings ▸ Startup also has a switch) |
 | `sfltool dumpbtm` | May need Full Disk Access / root for the complete Background Task Management list; the launchd folders are always scanned |
 

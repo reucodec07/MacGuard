@@ -9,7 +9,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu-bar utility: no Dock icon until a window is open.
         NSApp.setActivationPolicy(.accessory)
-        NSApp.applicationIconImage = AppIcon.make()
+        // The packaged app ships AppIcon.icns; only draw an icon ourselves for a bare binary.
+        if Bundle.main.url(forResource: "AppIcon", withExtension: "icns") == nil {
+            NSApp.applicationIconImage = AppIcon.make()
+        }
         buildMainMenu()
 
         menuBarController = MenuBarController()
