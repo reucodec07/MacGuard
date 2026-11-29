@@ -1,8 +1,7 @@
 import Foundation
-import os.log
 
 struct SystemDomainStateCache {
-    private static let logger = Logger(subsystem: "com.macguard", category: "SystemDomainStateCache")
+    private static let logger = AppLog("SystemDomainStateCache")
 
     /// Builds a cache of system domain labels currently loaded/present.
     /// Returns an empty set if parsing fails or execution times out.
