@@ -117,6 +117,11 @@ final class BTMParsingTests: XCTestCase {
         XCTAssertEqual(entries[0].type, "app (0x2)")
     }
 
+    func testToleratesCarriageReturnLineEndings() {
+        let out = "#1:\r  Identifier: com.a.one\r  URL: file:///Library/LaunchAgents/com.a.one.plist\r\r#2:\r  Identifier: com.b.two\r"
+        XCTAssertEqual(BTMParser.parse(out).map { $0.identifier }, ["com.a.one", "com.b.two"])
+    }
+
     func testDispositionParsing() {
         XCTAssertEqual(BTMParser.parseDisposition("[enabled, allowed, visible, notified] (0xb)"), 0xb)
         XCTAssertEqual(BTMParser.parseDisposition("[enabled] 0x11"), 0x11)

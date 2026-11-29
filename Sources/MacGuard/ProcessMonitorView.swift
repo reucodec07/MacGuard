@@ -180,7 +180,10 @@ struct ProcessMonitorView: View {
                 .font(.headline)
                 .foregroundColor(.secondary)
 
-            if rows.isEmpty {
+            if let problem = monitor.pollError, monitor.allProcesses.isEmpty {
+                BannerView(title: "Can't read the process list", subtitle: problem,
+                           style: .critical, actionLabel: "Retry", action: { monitor.refresh() })
+            } else if rows.isEmpty {
                 Text(monitor.allProcesses.isEmpty ? "Collecting process data…" : "No processes match your search.")
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)

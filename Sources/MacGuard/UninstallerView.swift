@@ -5,7 +5,7 @@ struct UninstallerView: View {
     // Shared: the selected app and its scan survive switching tabs.
     @ObservedObject private var uninstaller = AppUninstaller.shared
     @State private var showConfirm       = false
-    @State private var selectedID: UUID?
+    @State private var selectedID: String?
     @State private var resultMessage     = ""
     @State private var showResult        = false
     @State private var resultSuccess     = true

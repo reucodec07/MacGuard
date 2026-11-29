@@ -277,6 +277,19 @@ class LoginItemsManager: ObservableObject {
             known.insert(item.identifier)
         }
 
+        // 3b. launchd's own enable/disable overrides are authoritative for plist-backed items — they are
+        //     exactly what MacGuard's toggles change. (BTM tracks user approval and can lag behind.)
+        let disabledUser = LaunchctlDisabledDB.disabledLabels(
+            from: await ProcessRunner.shared.run("/bin/launchctl", ["print-disabled", "gui/\(getuid())"], timeout: 5).stdout)
+        let disabledSystem = LaunchctlDisabledDB.disabledLabels(
+            from: await ProcessRunner.shared.run("/bin/launchctl", ["print-disabled", "system"], timeout: 5).stdout)
+        for i in parsed.indices where parsed[i].plistURL != nil {
+            let overridden = parsed[i].type == .launchDaemon
+                ? disabledSystem.contains(parsed[i].identifier)
+                : disabledUser.contains(parsed[i].identifier)
+            if overridden { parsed[i].rawDisposition &= ~0x1 }
+        }
+
         // 4. Associate each item with its app from the in-memory index (no per-item disk scans)
         for i in parsed.indices where parsed[i].associatedApp == nil {
             parsed[i].associatedApp = appIndex.lookup(identifier: parsed[i].identifier)

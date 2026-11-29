@@ -20,7 +20,8 @@ struct PreflightIssue {
 }
 
 struct AppBundle: Identifiable, Hashable {
-    var id       = UUID()
+    /// Stable across rescans (a random UUID per scan orphaned the selection every time you rescanned).
+    var id: String { path.path }
     let name:              String
     let path:              URL   // as found (may be translocated)
     let realPath:          URL   // canonical path via realpath()
@@ -438,11 +439,11 @@ class AppUninstaller: ObservableObject {
             while index < apps.count {
                 let batch = Array(apps[index..<min(index + batchSize, apps.count)])
                 index += batchSize
-                let sizes = await withTaskGroup(of: (UUID, Int64).self, returning: [(UUID, Int64)].self) { group in
+                let sizes = await withTaskGroup(of: (String, Int64).self, returning: [(String, Int64)].self) { group in
                     for app in batch {
                         group.addTask { (app.id, await FileProbe.size(of: app.realPath.path)) }
                     }
-                    var out: [(UUID, Int64)] = []
+                    var out: [(String, Int64)] = []
                     for await entry in group { out.append(entry) }
                     return out
                 }
@@ -540,7 +541,7 @@ class AppUninstaller: ObservableObject {
             issues.append(.init(
                 severity: .info, icon: "play.circle",
                 title: "\(app.name) is running",
-                detail: "MacGuard will ask it to quit first (and force-quit it if it does not)."))
+                detail: "MacGuard will ask it to quit first. It is never force-quit — if it asks to save changes, finish that and press Uninstall again."))
         }
 
         // APFS local snapshots
@@ -644,8 +645,18 @@ class AppUninstaller: ObservableObject {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             let myUID = getuid()
 
-            // 1. Quit the app politely, then anything still running from inside its bundle.
-            await self.quitRunningApp(app)
+            // 1. Ask the app to quit. We deliberately do NOT force-quit it: an app that is still running
+            //    after the grace period is usually showing "save changes?" and force-quitting would
+            //    destroy that work (the old code ran `kill -9` straight away). Nothing has been
+            //    deleted yet, so stop here and let the user finish up.
+            guard await self.quitRunningApp(app) else {
+                self.isUninstalling = false
+                completion(false,
+                    "⏸ \(app.name) is still running — it may be asking whether to save changes.\n\n" +
+                    "Quit it yourself, then press Uninstall again. Nothing was deleted.")
+                return
+            }
+            // Helpers / updaters of the (now quit) app that are still running from inside its bundle.
             await AppUninstaller.terminateProcesses(insideBundle: appPath.path)
 
             // 2. Unregister from Launch Services (user level) before the bundle disappears.
@@ -719,16 +730,16 @@ class AppUninstaller: ObservableObject {
         return LeftoverPaths.serviceLabel(forPlistPath: plist.path)
     }
 
-    private func quitRunningApp(_ app: AppBundle) async {
+    /// Returns true once no instance is running any more (immediately if none was).
+    private func quitRunningApp(_ app: AppBundle) async -> Bool {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID)
-        guard !running.isEmpty else { return }
+        guard !running.isEmpty else { return true }
         for instance in running { instance.terminate() }
-        for _ in 0..<15 {                                   // up to ~3 s of grace
-            if running.allSatisfy({ $0.isTerminated }) { return }
+        for _ in 0..<25 {                                   // up to ~5 s of grace
+            if running.allSatisfy({ $0.isTerminated }) { return true }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        for instance in running where !instance.isTerminated { instance.forceTerminate() }
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        return running.allSatisfy { $0.isTerminated }
     }
 
     /// Terminates *the user's own* processes whose executable lives inside the app bundle (helpers,

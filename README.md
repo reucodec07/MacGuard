@@ -82,7 +82,8 @@ Full visibility and control over everything that runs at login.
 - Parses `sfltool dumpbtm` (real `Type: app (0x2)` / `legacy agent (0x10004)` layout; may need Full Disk Access)
 - Always also scans `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`
 - Shows type (LaunchDaemon / LaunchAgent / Login Item / Background Item) and the owning app
-- Enable/disable via `launchctl enable/disable` + `bootstrap/bootout`; results are reported honestly
+- Enable/disable via `launchctl enable/disable` + `bootstrap/bootout`; results are reported honestly, and the
+  on/off state comes from launchd's own override database (`launchctl print-disabled`), so it is right immediately
 - Confirmation dialogs for disable / remove / bulk-disable; bulk actions act on the **selected** rows
 - LaunchDaemons (root) are handled through one administrator prompt per batch
 - Items registered by an app through `SMAppService` can't be toggled by other apps — MacGuard sends you to
@@ -291,6 +292,11 @@ Keychain item after you rebuild. Sign with a stable identity (`SIGN_IDENTITY="De
 - **Administrator password** — only when something truly needs root (LaunchDaemons, files in `/Library`).
 - **Notifications** — only if you enable CPU/RAM alerts.
 
+### Where things are stored
+- Settings: `UserDefaults` (`com.macguard.MacGuard`).
+- Anthropic key: macOS Keychain (service `MacGuard`), read lazily the first time it is needed — not at launch.
+- Nothing is written anywhere else; MacGuard keeps no logs or caches of its own.
+
 ### Smart Cleanup AI key
 Open **Settings ▸ AI Insights**, paste your Anthropic API key, and leave *Remember API Key* on to store it in the
 macOS Keychain (turn it off to keep it in memory only). No source edits are needed. Leave the key empty to use
@@ -323,7 +329,8 @@ scripts/portable_check.sh       # Foundation-only logic: parsers, safety gates, 
 | Local Items keychain | Not accessible via any API without user-facing auth prompt |
 | Administrator scripts | `osascript` escalation is not App Sandbox-safe — see Technical Decisions above |
 | App icon | Drawn at runtime (Dock / About); the `.app` has no `.icns`, so Finder shows a generic icon |
-| Login at launch | The main window opens whenever MacGuard starts, including at login |
+| Window at startup | Opens when you launch MacGuard; skipped automatically when macOS starts it at login (Settings ▸ Startup also has a switch) |
+| `sfltool dumpbtm` | May need Full Disk Access / root for the complete Background Task Management list; the launchd folders are always scanned |
 
 ---
 

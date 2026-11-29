@@ -51,7 +51,7 @@ enum BTMParser {
             sawField = false
         }
 
-        for rawLine in output.components(separatedBy: "\n") {
+        for rawLine in output.components(separatedBy: CharacterSet.newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { flush(); continue }
             if isEntryStart(line) { flush(); continue }

@@ -225,7 +225,9 @@ struct LoginItemsView: View {
                 selectedItem = item
                 isInspectorPresented = true
             } onToggle: {
-                if item.isEnabled { pendingToggle = item }
+                // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
+                // "are you sure?" dialog and go straight to the explanation / System Settings.
+                if item.isEnabled && item.plistURL != nil { pendingToggle = item }
                 else {
                     manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
                 }
@@ -264,8 +266,8 @@ struct LoginItemsView: View {
 
     private var fdaBanner: some View {
         BannerView(
-            title: "Full Disk Access Required",
-            subtitle: "Grant access to see background items from all users.",
+            title: "Limited login-item details",
+            subtitle: "macOS shares the full Background Task Management list only with Full Disk Access. MacGuard still lists everything in the launchd folders.",
             style: .warning,
             actionLabel: "Open Settings",
             action: {

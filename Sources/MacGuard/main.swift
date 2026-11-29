@@ -69,7 +69,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.identifier = NSUserInterfaceItemIdentifier("main")
         window.delegate = self
-        window.minSize = NSSize(width: 900, height: 600)
+        window.minSize = NSSize(width: 1000, height: 640)   // = ContentView's own minimum, or content gets clipped
 
         mainWindow = window
         present(window)
@@ -90,6 +90,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = NSHostingView(rootView: SettingsView())
         window.isReleasedWhenClosed = false
         window.delegate = self
+        window.minSize = NSSize(width: 500, height: 600)
 
         settingsWindow = window
         present(window)

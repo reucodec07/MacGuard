@@ -75,6 +75,13 @@ struct DiskAnalyzerView: View {
                 showCleanup = false
             }
         }
+        // Sizes shown here are stale once Smart Cleanup removed things — refresh them.
+        .onChange(of: showCleanup) { isOpen in
+            if !isOpen && cleanupEngine.itemsRemoved {
+                cleanupEngine.itemsRemoved = false
+                analyzer.rescan()
+            }
+        }
         .onAppear {
             withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
                 shimmer = true

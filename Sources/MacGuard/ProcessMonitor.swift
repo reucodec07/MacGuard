@@ -48,6 +48,10 @@ final class ProcessMonitor: ObservableObject {
     /// Set after a Quit / Force Kill attempt so the UI can tell the user what happened.
     @Published var actionMessage: String?
 
+    /// Non-nil while the process list cannot be read (e.g. `ps` could not run), so the UI can say
+    /// so instead of showing an empty monitor forever.
+    @Published var pollError: String?
+
     // MARK: main-thread state
 
     private var timer: Timer?
@@ -180,7 +184,11 @@ final class ProcessMonitor: ObservableObject {
 
     private func publish(_ result: PollResult?) {
         isFetching = false
-        guard let r = result else { return }
+        guard let r = result else {
+            pollError = "MacGuard could not read the process list (/bin/ps failed to run or returned nothing)."
+            return
+        }
+        pollError = nil
 
         allProcesses       = r.all
         processes          = r.display

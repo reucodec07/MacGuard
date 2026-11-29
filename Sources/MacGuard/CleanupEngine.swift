@@ -16,6 +16,8 @@ class CleanupEngine: ObservableObject {
     @Published var aiSummary:     String?   // Haiku's one-line overview
     @Published var isDeleting     = false
     @Published var deleteResult:  String?
+    /// True once something was actually removed since the last analysis (the disk view then rescans).
+    @Published var itemsRemoved   = false
 
     private let ai = AICleanupAnalyser()
     private var analysisGeneration = 0      // main-thread only; guards against stale results
@@ -29,6 +31,7 @@ class CleanupEngine: ObservableObject {
         let generation = analysisGeneration
 
         isAnalysing   = true
+        itemsRemoved  = false
         isAIEnhancing = false
         aiSummary     = nil
         suggestions   = []
@@ -249,6 +252,7 @@ class CleanupEngine: ObservableObject {
                 self.staged      = self.staged.filter { !deletedIDs.contains($0.id) }
                 self.suggestions = self.suggestions.filter { !deletedIDs.contains($0.id) }
                 self.isDeleting  = false
+                if deletedCount > 0 { self.itemsRemoved = true }
                 completion(deletedCount, freedBytes, failMsg)
             }
         }
@@ -332,6 +336,7 @@ class CleanupEngine: ObservableObject {
                 self.staged      = self.staged.filter { !trashedIDs.contains($0.id) }
                 self.suggestions = self.suggestions.filter { !trashedIDs.contains($0.id) }
                 self.isDeleting  = false
+                if deletedCount > 0 { self.itemsRemoved = true }
                 completion(deletedCount, freedBytes, failMsg)
             }
         }

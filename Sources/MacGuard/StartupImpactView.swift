@@ -62,10 +62,10 @@ struct StartupImpactView: View {
                         
                         if manager.needsFDA {
                             BannerView(
-                                title: "Full Disk Access Required",
-                                subtitle: "Grant access in System Settings to see all startup items.",
-                                style: .warning,
-                                actionLabel: "Grant Access",
+                                title: "Limited startup-item details",
+                                subtitle: "Items registered through macOS's Background Task Management need Full Disk Access to appear. Everything in the launchd folders is still scored.",
+                                style: .info,
+                                actionLabel: "Open Privacy Settings",
                                 action: {
                                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
                                 }

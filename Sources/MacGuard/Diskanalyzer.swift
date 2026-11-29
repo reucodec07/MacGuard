@@ -87,6 +87,12 @@ class DiskAnalyzer: ObservableObject {
         startNewScan(url)
     }
 
+    /// Re-scan the folder currently shown (e.g. after Smart Cleanup removed things).
+    func rescan() {
+        guard let url = breadcrumbs.last else { return }
+        startNewScan(url)
+    }
+
     func cancel() {
         scanGeneration += 1
         isScanning = false
