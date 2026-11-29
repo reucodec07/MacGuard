@@ -249,10 +249,33 @@ class ProcessRunner {
         return path
     }
 
-    /// Escapes text for use inside a double-quoted AppleScript string literal.
+    /// Escapes text for use inside a double-quoted AppleScript string literal (also newlines/tabs, so
+    /// a multi-line script never puts raw line breaks into the `osascript -e` argument).
     static func appleScriptLiteral(_ text: String) -> String {
         text.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    /// The script as a single `bash -c '…'` command — no file on disk at all.
+    ///
+    /// A script *file* is owned by the user, so any process running as that user could rewrite it in
+    /// the window between "password accepted" and "root executes it". Passing the text inline closes
+    /// that window.
+    static func adminInlineCommand(forScript lines: [String]) -> String {
+        let script = lines.joined(separator: "\n") + "\n"
+        return "/bin/bash -c " + LaunchctlScripts.q(script)
+    }
+
+    /// Longest inline command we will hand to `do shell script` (the kernel's argument limit is
+    /// ~1 MB; stay well below it). Bigger scripts fall back to a private temp file.
+    static let maxInlineAdminCommandBytes = 200_000
+
+    /// AppleScript that runs `command` as root.
+    static func adminAppleScript(forInlineCommand command: String) -> String {
+        "do shell script \"\(appleScriptLiteral(command))\" with administrator privileges"
     }
 
     /// Builds the AppleScript source that runs a script file as root and preserves its exit status.
@@ -272,14 +295,22 @@ class ProcessRunner {
     @discardableResult
     func runAdminScript(_ lines: [String]) async -> (success: Bool, output: String) {
         #if os(macOS)
-        guard let path = ProcessRunner.makeSecureTempScript(lines: lines) else {
-            logger.error("Could not create temporary admin script.")
-            return (false, "Security error: could not create a temporary script file.")
+        let inline = ProcessRunner.adminInlineCommand(forScript: lines)
+        let source: String
+        var tempPath: String?
+        if inline.utf8.count <= ProcessRunner.maxInlineAdminCommandBytes {
+            source = ProcessRunner.adminAppleScript(forInlineCommand: inline)
+        } else {
+            guard let path = ProcessRunner.makeSecureTempScript(lines: lines) else {
+                logger.error("Could not create temporary admin script.")
+                return (false, "Security error: could not create a temporary script file.")
+            }
+            tempPath = path
+            source = ProcessRunner.adminAppleScript(forScriptAt: path)
         }
-        let source = ProcessRunner.adminAppleScript(forScriptAt: path)
         // Generous timeout: the user may take a while to type their password.
         let res = await run("/usr/bin/osascript", ["-e", source], options: RunOptions(timeout: 900))
-        unlink(path)   // normally already removed by the script itself
+        if let path = tempPath { unlink(path) }   // normally already removed by the script itself
 
         if res.exitCode == 0 {
             return (true, res.stdout.trimmingCharacters(in: .whitespacesAndNewlines))

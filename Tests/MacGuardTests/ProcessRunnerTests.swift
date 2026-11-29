@@ -119,6 +119,46 @@ final class ProcessRunnerTests: XCTestCase {
         }
     }
 
+    // The privileged script is passed inline (no user-writable file for another process to tamper with).
+    func testInlineAdminCommandRunsTheScriptExactlyAndKeepsExitStatus() throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("macguard inline's \"test\" \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let cmd = ProcessRunner.adminInlineCommand(forScript: [
+            "#!/bin/bash",
+            "touch \(LaunchctlScripts.q(marker.path))",
+            "echo 'it'\\''s fine'",
+            "exit 7",
+        ])
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", cmd]                 // what `do shell script` does with the string
+        let pipe = Pipe(); p.standardOutput = pipe
+        try p.run()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 7)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(out.trimmingCharacters(in: .whitespacesAndNewlines), "it's fine")
+    }
+
+    func testInlineAdminAppleScriptHasNoRawLineBreaksAndEscapesEverything() {
+        let cmd = ProcessRunner.adminInlineCommand(forScript: ["echo \"hi\"", "echo 'x'", "tab\there"])
+        let source = ProcessRunner.adminAppleScript(forInlineCommand: cmd)
+        XCTAssertFalse(source.contains("\n"), "raw newlines must be escaped inside the AppleScript literal")
+        XCTAssertFalse(source.contains("\t"))
+        XCTAssertTrue(source.hasPrefix("do shell script \""))
+        XCTAssertTrue(source.hasSuffix("\" with administrator privileges"))
+        XCTAssertFalse(source.contains("/tmp") || source.contains("macguard."), "no temp file involved")
+    }
+
+    func testLargeScriptsFallBackToTheFileRoute() {
+        let big = (0..<8000).map { "rm -rf '/tmp/some/long/path/number-\($0)-xxxxxxxxxxxxxxxxxxxxxxxxxxxx'" }
+        XCTAssertGreaterThan(ProcessRunner.adminInlineCommand(forScript: big).utf8.count,
+                             ProcessRunner.maxInlineAdminCommandBytes)
+        XCTAssertLessThan(ProcessRunner.adminInlineCommand(forScript: ["echo hi"]).utf8.count,
+                          ProcessRunner.maxInlineAdminCommandBytes)
+    }
+
     func testAppleScriptLiteralEscapesBackslashAndQuote() {
         XCTAssertEqual(ProcessRunner.appleScriptLiteral("a\\b\"c"), "a\\\\b\\\"c")
     }

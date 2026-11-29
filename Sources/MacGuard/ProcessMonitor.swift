@@ -369,6 +369,13 @@ final class ProcessMonitor: ObservableObject {
             pageSize:        UInt64(getpagesize()))
     }
 
+    /// The executable currently running as `pid` (nil if it is gone or not inspectable).
+    private static func currentExecutablePath(pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return length > 0 ? String(cString: buffer) : nil
+    }
+
     private static func threadCount(pid: Int32) -> Int? {
         var info = proc_taskinfo()
         let size = Int32(MemoryLayout<proc_taskinfo>.stride)
@@ -398,6 +405,19 @@ final class ProcessMonitor: ObservableObject {
     private func send(_ signal: Int32, to p: AppProcess, verb: String) -> Bool {
         guard KillGuard.canSignal(pid: p.pid, ownPID: getpid()) else {
             actionMessage = "MacGuard won't signal \(p.name) (PID \(p.pid))."
+            return false
+        }
+        // The list may be seconds old. If the process exited and macOS reused its PID for something
+        // else of yours, signalling it would hit the wrong process — verify it is still the same program.
+        if let current = ProcessMonitor.currentExecutablePath(pid: p.pid),
+           (current as NSString).lastPathComponent != p.name {
+            actionMessage = "\(p.name) has already exited — PID \(p.pid) now belongs to another process, so nothing was signalled."
+            refresh()
+            return false
+        }
+        if Darwin.kill(p.pid, 0) != 0 && errno == ESRCH {
+            actionMessage = "\(p.name) has already exited."
+            refresh()
             return false
         }
         if Darwin.kill(p.pid, signal) == 0 {
