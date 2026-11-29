@@ -94,7 +94,9 @@ enum UninstallScript {
     }
 
     static func parseFailures(_ output: String) -> [String] {
-        output.components(separatedBy: "\n")
+        // AppleScript's `do shell script` converts "\n" in the result to "\r" (classic Mac line
+        // endings), so accept every newline flavour.
+        output.components(separatedBy: CharacterSet.newlines)
             .filter { $0.hasPrefix("FAILED:") }
             .map { String($0.dropFirst("FAILED:".count)) }
             .filter { !$0.isEmpty }

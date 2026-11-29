@@ -117,6 +117,11 @@ final class UninstallScriptTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: "/tmp/pwned"), "no command substitution may execute")
     }
 
+    func testParseFailuresAcceptsCarriageReturnLineEndings() {
+        // osascript prints `do shell script` results with \r line endings.
+        XCTAssertEqual(UninstallScript.parseFailures("FAILED:/a\rFAILED:/b c\r\nFAILED:/d\n"), ["/a", "/b c", "/d"])
+    }
+
     func testParseFailuresIgnoresNoise() {
         XCTAssertEqual(UninstallScript.parseFailures("hello\nFAILED:/a/b\nFAILED:\nFAILED:/c d\n"), ["/a/b", "/c d"])
     }
