@@ -64,7 +64,9 @@ struct StartupScore {
 }
 
 struct ScoredLoginItem: Identifiable {
-    let id    = UUID()
+    /// Stable identity. This used to be `UUID()`, i.e. a *new* id for every item on every scoring
+    /// pass (once a second), so SwiftUI tore down and rebuilt the entire list each tick.
+    var id: String { item.identifier }
     let item:   LoginItem
     var score:  StartupScore
 }
@@ -78,17 +80,58 @@ struct ScoredLoginItem: Identifiable {
 class StartupScorer: ObservableObject {
     @Published var scoredItems: [ScoredLoginItem] = []
 
-    // MARK: — Score all items against current live process snapshot
-    // processes: the current snapshot from ProcessMonitor.processes (all processes, not just top N)
-    func scoreAll(_ items: [LoginItem], liveProcesses: [AppProcess]) {
-        let scored = items
-            .map { item -> ScoredLoginItem in
-                let liveProcess = findProcess(for: item, in: liveProcesses)
-                return ScoredLoginItem(item: item, score: score(item, live: liveProcess))
-            }
-            .sorted { $0.score.numeric > $1.score.numeric }
+    // Everything below `queue` is confined to it. Scoring used to run on the main thread and
+    // re-read every plist from disk on every poll (hundreds of file reads per second).
+    private let queue = DispatchQueue(label: "com.macguard.startupscorer", qos: .userInitiated)
+    private var heuristicCache: [String: StartupScore] = [:]
+    private var matchCache: [String: MatchInfo] = [:]
+    private var lastSignature: [String] = []
 
-        DispatchQueue.main.async { self.scoredItems = scored }
+    private struct MatchInfo {
+        let names: Set<String>
+        let programPath: String
+    }
+
+    /// Forget cached plist analysis (call after the login-item list was refreshed).
+    func resetCache() {
+        queue.async { [weak self] in
+            self?.heuristicCache.removeAll()
+            self?.matchCache.removeAll()
+        }
+    }
+
+    // MARK: — Score all items against current live process snapshot
+    // processes: the current snapshot from ProcessMonitor.allProcesses (all processes, not just top N)
+    func scoreAll(_ items: [LoginItem], liveProcesses: [AppProcess]) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+
+            // The plist analysis is cached per item; drop it whenever the set of items changes.
+            let signature = items.map { $0.identifier + "|" + ($0.plistURL?.path ?? "") }.sorted()
+            if signature != self.lastSignature {
+                self.heuristicCache.removeAll()
+                self.matchCache.removeAll()
+                self.lastSignature = signature
+            }
+
+            var byName: [String: AppProcess] = [:]
+            var byPath: [String: AppProcess] = [:]
+            for p in liveProcesses {
+                byPath[p.path] = p
+                let key = p.name.lowercased()
+                if let existing = byName[key], existing.cpuPercent >= p.cpuPercent { continue }
+                byName[key] = p
+            }
+
+            let scored = items
+                .map { item -> ScoredLoginItem in
+                    let live = self.findProcess(for: item, byName: byName, byPath: byPath, all: liveProcesses)
+                    return ScoredLoginItem(item: item, score: self.score(item, live: live))
+                }
+                .sorted { $0.score.numeric > $1.score.numeric }
+
+            DispatchQueue.main.async { self.scoredItems = scored }
+        }
     }
 
     // MARK: — Score a single item
@@ -124,41 +167,70 @@ class StartupScorer: ObservableObject {
     }
 
     // MARK: — Process matching
-    // Tries to match a LoginItem to a running process by:
-    //   1. Last component of Program/ProgramArguments path
-    //   2. Significant bundle ID segments
-    //   3. Display name
-    private func findProcess(for item: LoginItem, in processes: [AppProcess]) -> AppProcess? {
-        // Build candidate names from the identifier and plist
-        var candidates = Set<String>()
-        candidates.insert(item.identifier.lowercased())
+    // Order of confidence:
+    //   1. a running process whose executable *is* the plist's Program
+    //   2. a running process that lives inside the item's associated .app bundle
+    //   3. exact (case-insensitive) name equality with the program name / display name / label
+    // The old rule was `pname.contains(candidate) || candidate.contains(pname)`, which let tiny process
+    // names ("sh", "ps", "at") match almost any label.
+    private func matchInfo(for item: LoginItem) -> MatchInfo {
+        let key = item.identifier + "|" + (item.plistURL?.path ?? "")
+        if let cached = matchCache[key] { return cached }
 
-        // Bundle ID segments (skip short/generic ones)
-        let stopWords: Set<String> = ["com", "app", "org", "net", "io", "co", "the"]
-        item.identifier.components(separatedBy: ".")
-            .filter { $0.count > 3 && !stopWords.contains($0.lowercased()) }
-            .forEach { candidates.insert($0.lowercased()) }
+        var names = Set<String>()
+        names.insert(item.displayName.lowercased())
+        if let last = item.identifier.components(separatedBy: ".").last, last.count > 3 {
+            names.insert(last.lowercased())
+        }
 
-        candidates.insert(item.displayName.lowercased())
-
-        // Also try the binary name from the plist
-        if let plistURL = item.plistURL,
-           let dict = NSDictionary(contentsOf: plistURL) {
+        var programPath = ""
+        if let plistURL = item.plistURL, let dict = NSDictionary(contentsOf: plistURL) {
             let prog = (dict["Program"] as? String) ??
                        (dict["ProgramArguments"] as? [String])?.first ?? ""
             if !prog.isEmpty {
-                candidates.insert(URL(fileURLWithPath: prog).lastPathComponent.lowercased())
+                programPath = prog
+                names.insert(URL(fileURLWithPath: prog).lastPathComponent.lowercased())
             }
         }
 
-        return processes.first { process in
-            let pname = process.name.lowercased()
-            return candidates.contains(where: { pname.contains($0) || $0.contains(pname) })
+        let info = MatchInfo(names: names, programPath: programPath)
+        matchCache[key] = info
+        return info
+    }
+
+    private func findProcess(for item: LoginItem,
+                             byName: [String: AppProcess],
+                             byPath: [String: AppProcess],
+                             all: [AppProcess]) -> AppProcess? {
+        let info = matchInfo(for: item)
+
+        if !info.programPath.isEmpty, let hit = byPath[info.programPath] { return hit }
+
+        if let app = item.associatedApp {
+            let prefix = app.path + "/"
+            var best: AppProcess?
+            for p in all where p.path.hasPrefix(prefix) {
+                if best == nil || p.cpuPercent > best!.cpuPercent { best = p }
+            }
+            if let best = best { return best }
         }
+
+        for name in info.names {
+            if let hit = byName[name] { return hit }
+        }
+        return nil
     }
 
     // MARK: — Heuristic scoring (plist key analysis, no process needed)
     func heuristicScore(_ item: LoginItem) -> StartupScore {
+        let key = item.identifier + "|" + (item.plistURL?.path ?? "")
+        if let cached = heuristicCache[key] { return cached }
+        let fresh = computeHeuristicScore(item)
+        heuristicCache[key] = fresh
+        return fresh
+    }
+
+    private func computeHeuristicScore(_ item: LoginItem) -> StartupScore {
         var pts     = 0
         var factors = [String]()
 
@@ -264,8 +336,10 @@ class StartupScorer: ObservableObject {
 
     // MARK: — Summary helpers
     var estimatedLoginDelay: String {
-        let crit = Double(scoredItems.filter { $0.score.level == .critical }.count)
-        let high = Double(scoredItems.filter { $0.score.level == .high    }.count)
+        // Disabled items do not run at login, so they must not inflate the estimate.
+        let active = scoredItems.filter { $0.item.isEnabled }
+        let crit = Double(active.filter { $0.score.level == .critical }.count)
+        let high = Double(active.filter { $0.score.level == .high    }.count)
         let est  = crit * 1.5 + high * 0.7
         if est < 0.5 { return "< 1s" }
         return String(format: "~%.0fs", est)

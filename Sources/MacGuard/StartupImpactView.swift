@@ -22,8 +22,10 @@ enum ScoreFilter: String, CaseIterable {
 struct StartupImpactView: View {
     @State private var searchText = ""
     @StateObject private var scorer = StartupScorer()
-    @StateObject private var manager = LoginItemsManager()
-    @StateObject private var monitor = ProcessMonitor()
+    // Shared instances: this view used to create its *own* LoginItemsManager and ProcessMonitor, so
+    // every visit re-scanned everything and ran a second `ps` poller next to the real one.
+    @ObservedObject private var manager = LoginItemsManager.shared
+    @ObservedObject private var monitor = ProcessMonitor.shared
 
     @State private var filter: ScoreFilter = .all
     @State private var selectedItem: ScoredLoginItem?
@@ -70,7 +72,7 @@ struct StartupImpactView: View {
                             )
                         }
                         
-                        if manager.isLoading && scorer.scoredItems.isEmpty {
+                        if (manager.isLoading || !manager.hasLoadedOnce) && scorer.scoredItems.isEmpty {
                             loadingState
                         } else if filtered.isEmpty {
                             emptyState
@@ -89,8 +91,7 @@ struct StartupImpactView: View {
                         StartupImpactInspector(scored: scored) {
                             manager.toggle(scored.item) { ok, msg in
                                 toast = ok ? .success("Updated startup status") : .error(msg)
-                                manager.refresh()
-                                showInspector = false
+                                if ok { showInspector = false }
                             }
                         }
                     } else {
@@ -118,12 +119,14 @@ struct StartupImpactView: View {
             Spacer()
             
             Button {
+                scorer.resetCache()
                 manager.refresh()
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.bordered)
             .disabled(manager.isLoading)
+            .help("Rescan startup items")
             
             TextField("Search Startup Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
@@ -312,9 +315,10 @@ struct StartupImpactView: View {
     // MARK: - Logic
 
     private func startMonitoring() {
-        monitor.setForeground()
+        monitor.beginForeground("startup")
         monitor.start()
-        manager.refresh()
+        if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
+        cancellables.removeAll()   // never stack subscriptions across repeated onAppear
 
         manager.$isLoading
             .filter { !$0 }
@@ -328,7 +332,8 @@ struct StartupImpactView: View {
     }
 
     private func stopMonitoring() {
-        monitor.stop()
+        // The monitor is shared with the rest of the app — release our claim, never stop it.
+        monitor.endForeground("startup")
         cancellables.removeAll()
     }
 }
