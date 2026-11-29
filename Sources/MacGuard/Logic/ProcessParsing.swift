@@ -24,20 +24,25 @@ enum PSParser {
     /// longer account names.
     static let arguments = ["-axo", "pid=,time=,rss=,wq=,uid=,comm="]
 
-    static func parse(_ output: String) -> [PSRow] {
+    /// Same columns without `wq` — used when the system's `ps` rejects that keyword. (If it did, `ps`
+    /// would exit with an error and the whole monitor would silently show nothing.)
+    static let fallbackArguments = ["-axo", "pid=,time=,rss=,uid=,comm="]
+
+    static func parse(_ output: String, hasWorkqueue: Bool = true) -> [PSRow] {
         var rows: [PSRow] = []
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
-            if let row = parseLine(rawLine) { rows.append(row) }
+            if let row = parseLine(rawLine, hasWorkqueue: hasWorkqueue) { rows.append(row) }
         }
         return rows
     }
 
-    /// Fields: pid, time, rss, wq, uid, comm. Only `comm` may contain spaces.
-    static func parseLine(_ line: Substring) -> PSRow? {
+    /// Fields: pid, time, rss, [wq], uid, comm. Only `comm` may contain spaces.
+    static func parseLine(_ line: Substring, hasWorkqueue: Bool = true) -> PSRow? {
+        let leading = hasWorkqueue ? 5 : 4
         var fields: [Substring] = []
         var rest = line[...]
-        // Peel off five whitespace-delimited fields; whatever remains is the command.
-        while fields.count < 5 {
+        // Peel off the leading whitespace-delimited fields; whatever remains is the command.
+        while fields.count < leading {
             rest = rest.drop(while: { $0 == " " || $0 == "\t" })
             guard !rest.isEmpty else { return nil }
             let end = rest.firstIndex(where: { $0 == " " || $0 == "\t" }) ?? rest.endIndex
@@ -45,16 +50,49 @@ enum PSParser {
             rest = rest[end...]
         }
         let command = rest.trimmingCharacters(in: .whitespaces)
+        let uidField = hasWorkqueue ? fields[4] : fields[3]
         guard !command.isEmpty,
               let pid = Int32(fields[0]),
-              let uid = UInt32(fields[4]) else { return nil }
+              let uid = UInt32(uidField) else { return nil }
 
         return PSRow(pid: pid,
                      cpuSeconds: parseCPUTime(String(fields[1])),
                      rssKB: Double(fields[2]) ?? 0,
-                     workqueueThreads: Int(fields[3]) ?? 0,
+                     workqueueThreads: hasWorkqueue ? (Int(fields[3]) ?? 0) : 0,
                      uid: uid,
                      command: command)
+    }
+
+    // MARK: running ps
+
+    /// Runs `ps` synchronously with stderr discarded (an unread stderr pipe is a classic deadlock) and
+    /// stdin closed. Returns nil if `ps` could not be launched at all.
+    static func runSync(arguments: [String], executable: String = "/bin/ps") -> (output: String, status: Int32)? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: executable)
+        task.arguments = arguments
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
+        do { try task.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        return (String(decoding: data, as: UTF8.self), task.terminationStatus)
+    }
+
+    /// One process snapshot. Tries the full column set first and falls back to the reduced one if
+    /// the first attempt fails or yields nothing; `preferFallback` skips straight to the reduced set
+    /// once we have learned the system needs it.
+    static func snapshotSync(preferFallback: Bool = false) -> (rows: [PSRow], usedFallback: Bool)? {
+        if !preferFallback,
+           let full = runSync(arguments: arguments), full.status == 0 {
+            let rows = parse(full.output, hasWorkqueue: true)
+            if !rows.isEmpty { return (rows, false) }
+        }
+        guard let reduced = runSync(arguments: fallbackArguments), reduced.status == 0 else { return nil }
+        let rows = parse(reduced.output, hasWorkqueue: false)
+        return rows.isEmpty ? nil : (rows, true)
     }
 
     /// Accepts `ss.ss`, `mm:ss.ss` (minutes may exceed 59), `hh:mm:ss` and `dd-hh:mm:ss`.

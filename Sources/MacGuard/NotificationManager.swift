@@ -76,6 +76,11 @@ class NotificationManager: ObservableObject {
         guard let c = center else { return }
         if let last = lastNotified[id],
            Date().timeIntervalSince(last) < cooldown { return }
+        // Keys include the PID, so without pruning this dictionary grew for as long as the app ran.
+        if lastNotified.count > 200 {
+            let now = Date()
+            lastNotified = lastNotified.filter { now.timeIntervalSince($0.value) < cooldown }
+        }
         lastNotified[id] = Date()
         let content      = UNMutableNotificationContent()
         content.title    = title

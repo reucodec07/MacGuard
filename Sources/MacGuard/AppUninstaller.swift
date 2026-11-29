@@ -457,6 +457,9 @@ class AppUninstaller: ObservableObject {
         }
     }
 
+    /// Exposed for tests.
+    nonisolated static func listInstalledAppsForTesting() async -> [AppBundle] { await listInstalledApps() }
+
     nonisolated private static func listInstalledApps() async -> [AppBundle] {
         let fm   = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
@@ -733,8 +736,8 @@ class AppUninstaller: ObservableObject {
     /// which could kill any process that merely had the folder open or mentioned the id on its command line.
     nonisolated private static func terminateProcesses(insideBundle bundlePath: String) async {
         let prefix = bundlePath.hasSuffix("/") ? bundlePath : bundlePath + "/"
-        let ps = await ProcessRunner.shared.run("/bin/ps", PSParser.arguments, timeout: 10).stdout
-        let mine = PSParser.parse(ps).filter {
+        guard let snapshot = PSParser.snapshotSync() else { return }
+        let mine = snapshot.rows.filter {
             $0.uid == getuid() && $0.command.hasPrefix(prefix) && KillGuard.canSignal(pid: $0.pid, ownPID: getpid())
         }
         guard !mine.isEmpty else { return }

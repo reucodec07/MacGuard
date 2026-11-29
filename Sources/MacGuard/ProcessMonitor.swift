@@ -64,6 +64,7 @@ final class ProcessMonitor: ObservableObject {
     private var lastTicks:       CPUTicks?
     private var sysCPUHistory:   [Double] = []
     private var sysMemHistory:   [Double] = []
+    private var psNeedsFallback = false     // learned once if this system's ps rejects `wq`
     private var autoKill = AutoKillTracker(protectedNames: ProcessMonitor.protectedProcesses)
 
     static let protectedProcesses: Set<String> = [
@@ -202,10 +203,10 @@ final class ProcessMonitor: ObservableObject {
 
     /// Runs on `queue`.
     private func poll(sort: SortMode, limit: Int, autoKillEnabled: Bool, autoKillThreshold: Double) -> PollResult? {
-        guard let output = runPS() else { return nil }
+        guard let psResult = PSParser.snapshotSync(preferFallback: psNeedsFallback) else { return nil }
+        if psResult.usedFallback { psNeedsFallback = true }
         let now = Date()
-        let rows = PSParser.parse(output)
-        guard !rows.isEmpty else { return nil }
+        let rows = psResult.rows
         let myUID = getuid()
 
         var all: [AppProcess] = []
@@ -300,20 +301,6 @@ final class ProcessMonitor: ObservableObject {
                           cpu: cpuHistory, ram: ramHistory,
                           system: snapshot, sysCPU: sysCPUHistory, sysMem: sysMemHistory,
                           autoKilled: performed)
-    }
-
-    private func runPS() -> String? {
-        let task = Process()
-        task.executableURL  = URL(fileURLWithPath: "/bin/ps")
-        task.arguments      = PSParser.arguments
-        let pipe            = Pipe()
-        task.standardOutput = pipe
-        task.standardError  = FileHandle.nullDevice   // never leave a pipe nobody reads
-        task.standardInput  = FileHandle.nullDevice
-        do { try task.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        return String(data: data, encoding: .utf8)
     }
 
     private func userName(for uid: UInt32) -> String {

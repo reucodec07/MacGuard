@@ -30,8 +30,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // Show the main window on launch so the user can see the app is running.
-        showMainWindow()
+        // Show the window on a manual launch so the user can see the app is running — but not when
+        // macOS started MacGuard for them at login (it would pop a window up on every boot).
+        let settings = SettingsManager.shared
+        let bootedRecently = ProcessInfo.processInfo.systemUptime < 180
+        let startedAtLogin = bootedRecently && LoginItemManager.shared.status == .enabled
+        if settings.openWindowAtLaunch && !startedAtLogin {
+            showMainWindow()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        SettingsManager.shared.flushPendingKeySave()   // don't lose a just-pasted key to the debounce
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

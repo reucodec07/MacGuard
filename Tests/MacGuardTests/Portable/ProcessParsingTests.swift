@@ -65,6 +65,46 @@ final class ProcessParsingTests: XCTestCase {
         XCTAssertFalse(PSParser.arguments.contains(where: { $0.contains("user=") }))
     }
 
+    // MARK: fallback column set
+
+    func testParsesFallbackFormatWithoutWorkqueueColumn() {
+        let out = """
+            1   0:12.34   2048     0 /sbin/launchd
+          501   1:02:03  204800   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        """
+        let rows = PSParser.parse(out, hasWorkqueue: false)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[1].pid, 501)
+        XCTAssertEqual(rows[1].uid, 501)
+        XCTAssertEqual(rows[1].workqueueThreads, 0)
+        XCTAssertEqual(rows[1].name, "Google Chrome")
+    }
+
+    func testFallbackColumnsAreTheFullSetMinusWQ() {
+        XCTAssertTrue(PSParser.arguments.last!.contains("wq="))
+        XCTAssertFalse(PSParser.fallbackArguments.last!.contains("wq="))
+        XCTAssertEqual(PSParser.fallbackArguments.last, "pid=,time=,rss=,uid=,comm=")
+    }
+
+    /// Against the *real* `ps` of whatever machine runs the tests. On macOS the first column set
+    /// works; on systems whose `ps` rejects `wq` (like the Linux CI image) this proves the fallback
+    /// still produces a usable snapshot instead of an empty monitor.
+    func testLiveSnapshotContainsThisTestProcess() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/bin/ps") else { throw XCTSkip("no /bin/ps") }
+        let snap = try XCTUnwrap(PSParser.snapshotSync(), "ps produced nothing usable")
+        XCTAssertFalse(snap.rows.isEmpty)
+        let me = snap.rows.first { $0.pid == getpid() }
+        XCTAssertNotNil(me, "the current process must appear in its own snapshot")
+        XCTAssertEqual(me?.uid, UInt32(getuid()))
+        XCTAssertGreaterThan(me?.rssKB ?? 0, 0)
+    }
+
+    func testPreferFallbackSkipsTheFullColumnSet() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/bin/ps") else { throw XCTSkip("no /bin/ps") }
+        let snap = try XCTUnwrap(PSParser.snapshotSync(preferFallback: true))
+        XCTAssertTrue(snap.usedFallback)
+    }
+
     // MARK: system math
 
     func testCPUUsagePercent() {

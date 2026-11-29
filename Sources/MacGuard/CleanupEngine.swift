@@ -98,7 +98,8 @@ class CleanupEngine: ObservableObject {
                            safety: safety, reason: reason, confidence: confidence, lastAccessedDays: accessed)
     }
 
-    static func scanForSuggestions(allItems: [DiskItem], runningBundleIDs: Set<String>) async -> [CleanupItem] {
+    static func scanForSuggestions(allItems: [DiskItem], runningBundleIDs: Set<String>,
+                                   includeKnownJunkLocations: Bool = true) async -> [CleanupItem] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var found: [CleanupItem] = []
@@ -131,7 +132,7 @@ class CleanupEngine: ObservableObject {
              "App container — holds the app's own data and settings"),
         ]
 
-        for (dirPath, category, safety, reason) in junkScans {
+        for (dirPath, category, safety, reason) in junkScans where includeKnownJunkLocations {
             guard let children = try? fm.contentsOfDirectory(atPath: dirPath) else { continue }
             let urls = children
                 .map { URL(fileURLWithPath: dirPath).appendingPathComponent($0) }

@@ -296,6 +296,11 @@ Open **Settings ▸ AI Insights**, paste your Anthropic API key, and leave *Reme
 macOS Keychain (turn it off to keep it in memory only). No source edits are needed. Leave the key empty to use
 only the on-device rule engine.
 
+### Trying the auto-kill
+
+`scripts/cpu_hog.sh` burns CPU on purpose: enable **Settings ▸ Auto-Kill** (threshold ~50 %), run the script, and
+MacGuard asks the busy `bash` process to quit after ~3 polls (SIGTERM first, SIGKILL only if it persists).
+
 ### Tests
 
 ```bash

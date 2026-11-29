@@ -110,7 +110,7 @@ struct DiskAnalyzerView: View {
                     cleanupEngine.analyse(
                         rootURL:  analyzer.rootURL ?? FileManager.default.homeDirectoryForCurrentUser,
                         allItems: analyzer.items,
-                        apiKey:   SettingsManager.shared.anthropicApiKey
+                        apiKey:   SettingsManager.shared.apiKeyForUse()
                     )
                     showCleanup = true
                 } label: {
