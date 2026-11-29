@@ -27,3 +27,13 @@ jobs:
 
       - name: Build (release)
         run: swift build -c release 2>&1 | tee release.log; exit ${PIPESTATUS[0]}
+
+  # Cheap, runs without macOS minutes: parsers, safety gates and the process runner are Foundation-only.
+  portable-logic:
+    runs-on: ubuntu-latest
+    container: swift:5.10-jammy
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable tests
+        run: scripts/portable_check.sh

@@ -207,6 +207,14 @@ struct SettingsView: View {
                 }
             }
             
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "paperplane")
+                    .foregroundColor(.secondary)
+                Text("When you run Smart Cleanup with a key set, the paths and sizes of the items it flags (never file contents, and with your home folder shown as ~) are sent to Anthropic for review. Leave the key empty to keep everything on this Mac.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
             Link(destination: URL(string: "https://console.anthropic.com/")!) {
                 Label("Get API Key", systemImage: "arrow.up.right.square")
                     .font(.system(size: 12, weight: .bold))

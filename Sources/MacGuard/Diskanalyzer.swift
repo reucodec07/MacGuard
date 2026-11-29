@@ -32,18 +32,15 @@ struct DiskItem: Identifiable {
         }
     }
 
-    static func formatSize(_ bytes: Int64) -> String {
-        if bytes <= 0            { return "—" }
-        if bytes < 1_024         { return "\(bytes) B" }
-        if bytes < 1_048_576     { return String(format: "%.1f KB", Double(bytes)/1_024) }
-        if bytes < 1_073_741_824 { return String(format: "%.1f MB", Double(bytes)/1_048_576) }
-        return String(format: "%.2f GB", Double(bytes)/1_073_741_824)
-    }
+    static func formatSize(_ bytes: Int64) -> String { ByteFormat.string(bytes) }
 }
 
 // MARK: — DiskAnalyzer
 
 class DiskAnalyzer: ObservableObject {
+    /// Shared so a finished scan (and the Smart Cleanup suggestions built from it) survive tab switches.
+    static let shared = DiskAnalyzer()
+
     @Published var items: [DiskItem] = []
     @Published var isScanning = false
     @Published var progress = ""
@@ -135,7 +132,11 @@ class DiskAnalyzer: ObservableObject {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/du")
         task.arguments = ["-skx", url.path]
-        task.standardError = Pipe()
+        // `du` writes one stderr line per unreadable directory ("Operation not permitted" …). That used
+        // to go to a Pipe nobody read, so on a big tree (~/Library, /) the 64 KB pipe filled up, `du`
+        // blocked forever and the scan never finished.
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         task.standardOutput = pipe
 
@@ -156,6 +157,7 @@ class DiskAnalyzer: ObservableObject {
     private func doScan(_ dirURL: URL, gen: Int) {
         let fm = FileManager.default
 
+        let isHome = dirURL.path == fm.homeDirectoryForCurrentUser.path
         guard let entries = try? fm.contentsOfDirectory(
             at: dirURL,
             includingPropertiesForKeys: [
@@ -167,7 +169,9 @@ class DiskAnalyzer: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.scanGeneration == gen else { return }
                 self.isScanning = false
-                self.progress = "Cannot read this folder — permission denied"
+                self.progress = isHome
+                    ? "Cannot read this folder — grant MacGuard Full Disk Access in System Settings ▸ Privacy & Security"
+                    : "Cannot read this folder — permission denied (try granting Full Disk Access)"
             }
             return
         }
@@ -222,6 +226,8 @@ class DiskAnalyzer: ObservableObject {
         let group = DispatchGroup()
         let lock = NSLock()
         var sizedDirs = [DiskItem]()
+        var lastPublish = Date.distantPast
+        let fileItemsSnapshot = fileItems
 
         for dirURL in dirURLs {
             guard scanGeneration == gen else { break }
@@ -243,18 +249,28 @@ class DiskAnalyzer: ObservableObject {
                 let done      = sizedDirs.count
                 let totalDirs = dirURLs.count
 
-                // Rebuild: already-sized + still-pending + files
-                let sizedPaths    = Set(sizedDirs.map { $0.url.path })
-                let stillPending  = dirURLs
-                    .filter { !sizedPaths.contains($0.path) }
-                    .map    { url in DiskItem(url: url, name: url.lastPathComponent,
-                                              size: -1, isDir: true, isSymlink: false,
-                                              itemCount: -1, isPackage: false) }
-                let combined      = (sizedDirs + stillPending + fileItems)
-                    .sorted { max(0, $0.size) > max(0, $1.size) }
-                let knownTotal    = (sizedDirs + fileItems).reduce(Int64(0)) { $0 + $1.size }
+                // Publishing re-sorts every row and redraws the whole list, so do it at most ~4×/second
+                // (a folder with hundreds of sub-folders used to trigger hundreds of full re-sorts).
+                let now = Date()
+                let shouldPublish = done == totalDirs || now.timeIntervalSince(lastPublish) > 0.25
+                var combined = [DiskItem]()
+                var knownTotal: Int64 = 0
+                if shouldPublish {
+                    lastPublish = now
+                    // Rebuild: already-sized + still-pending + files
+                    let sizedPaths    = Set(sizedDirs.map { $0.url.path })
+                    let stillPending  = dirURLs
+                        .filter { !sizedPaths.contains($0.path) }
+                        .map    { url in DiskItem(url: url, name: url.lastPathComponent,
+                                                  size: -1, isDir: true, isSymlink: false,
+                                                  itemCount: -1, isPackage: false) }
+                    combined   = (sizedDirs + stillPending + fileItemsSnapshot)
+                        .sorted { max(0, $0.size) > max(0, $1.size) }
+                    knownTotal = (sizedDirs + fileItemsSnapshot).reduce(Int64(0)) { $0 + $1.size }
+                }
                 lock.unlock()
 
+                guard shouldPublish else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.scanGeneration == gen else { return }
                     self.items        = combined

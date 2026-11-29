@@ -18,13 +18,14 @@ Built entirely in Swift using SwiftUI, targeting macOS 13+. Direct distribution 
 Real-time process monitoring using two-sample delta CPU measurement — the same method macOS Activity Monitor uses internally.
 
 - CPU% calculated from cumulative `ps time=` ticks delta between polls (not lifetime average)
-- RAM, thread count per process
+- RAM per process; real thread counts via `libproc` for your own processes
 - Sparkline history charts (30 samples)
 - Sort by CPU, RAM, or Threads
-- Hover-reveal Quit / Force Kill buttons
-- Auto-kill threshold — automatically terminates processes exceeding a CPU%
-- 2s foreground polling / 30s background polling
-- Total CPU, RAM, process count, thread count summary bar
+- Hover-reveal Quit button (SIGTERM); Quit / Force Kill in the inspector — only for your own processes
+- Auto-kill threshold — a process above the threshold for 3 polls in a row is asked to quit (SIGTERM);
+  only if it keeps going is it force-killed. System and developer tools are protected
+- 2s foreground polling / 30s background polling (several screens can ask for fast polling at once)
+- Real machine-wide CPU % and memory used (from the kernel's host statistics, as Activity Monitor does)
 
 ### 🗑 App Uninstaller
 Deep app removal that handles every macOS edge case.
@@ -38,18 +39,28 @@ Deep app removal that handles every macOS edge case.
 - App-installed fonts
 - Temp caches in `/private/var/folders`
 
+**How it picks leftovers (conservatively):**
+- Names are matched against the app's **bundle identifier** (strong), its **exact name** (strong) or
+  `Name-…` / `Name …` prefixes (weak — shown, but **unticked by default**). Short generic words never match,
+  Apple's own `com.apple.*` files are never claimed for a third-party app, and sibling apps are respected
+  (uninstalling Chrome will not take Chrome Canary's data).
+- Every row has a checkbox; only ticked rows are deleted. Every path also passes a central safety gate
+  (no `/`, `/Library`, `~`, `~/Library`, `/Applications`, SIP paths, `..` tricks …) before anything is removed.
+
 **How it deletes safely:**
-- Phase 1: UTI deregistration via `lsregister -u` (before bundle is deleted)
-- Phase 2: Kill all processes by bundle ID + app name
-- Phase 3: `launchctl bootout/unload/remove` before deleting plists (prevents launchd re-spawn)
-- Phase 4: Per-file `lsof` batch kill, `chflags nouchg`, `chmod -RN` (strip ACLs), `xattr -cr`, then `rm`
-- Phase 5: `pkgutil --forget`, `tccutil reset All`, Launch Services DB rebuild
+- Quit the app gracefully (then force-quit it and any of *its own* helper processes if needed)
+- `lsregister -u` (user-level Launch Services deregistration) before the bundle is deleted
+- Your LaunchAgents are `launchctl bootout`-ed as **you** before their plists go (prevents launchd re-spawn)
+- Everything you are allowed to delete is deleted directly — **no password prompt**
+- Only what that could not remove is passed to **one** administrator script (daemons are stopped first,
+  `chflags nouchg` / `chmod -RN` / `xattr -cr`, then `rm`); the script reports exactly which paths failed
+- `tccutil reset All <bundle id>`; `pkgutil --forget <package id>` for the app's own receipts
 
 **Edge cases handled:**
 
 | Scenario | Fix |
 |---|---|
-| File handle open | `lsof` batch kill before delete |
+| File handle open | the app and its own helpers are quit first |
 | launchd re-spawns daemon | `launchctl bootout/unload/remove` before plist deletion |
 | Immutable flag (`uchg`) | `chflags -R nouchg` |
 | Quarantine xattr | `xattr -cr` |
@@ -68,11 +79,14 @@ Deep app removal that handles every macOS edge case.
 ### 🔐 Login Items Manager
 Full visibility and control over everything that runs at login.
 
-- Parses `sfltool dumpbtm` (requires Full Disk Access for complete results)
-- Falls back to directory scan of `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`
-- Shows type (LaunchDaemon / LaunchAgent / Login Item / Background Item)
-- Enable/disable via `launchctl bootstrap/bootout`
-- Remove plists directly
+- Parses `sfltool dumpbtm` (real `Type: app (0x2)` / `legacy agent (0x10004)` layout; may need Full Disk Access)
+- Always also scans `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`
+- Shows type (LaunchDaemon / LaunchAgent / Login Item / Background Item) and the owning app
+- Enable/disable via `launchctl enable/disable` + `bootstrap/bootout`; results are reported honestly
+- Confirmation dialogs for disable / remove / bulk-disable; bulk actions act on the **selected** rows
+- LaunchDaemons (root) are handled through one administrator prompt per batch
+- Items registered by an app through `SMAppService` can't be toggled by other apps — MacGuard sends you to
+  System Settings ▸ Login Items instead of pretending
 - FDA banner with "Relaunch Now" button (menu bar apps don't quit on window close)
 - Loads only once per session — guarded against SwiftUI's `onAppear` firing on every tab switch
 
@@ -133,21 +147,26 @@ Classifies items by path convention, extension, size, and last-accessed date:
 
 **Phase 2 — Claude Haiku review (optional, ~1–2s):**
 
-Only ambiguous items are sent (80–90% cost reduction vs sending all items):
-1. Unknown category items (rule engine gave up)
-2. App containers (`/Containers/`) — Haiku judges active vs abandoned
-3. Large uncertain items >50MB
-4. Ambiguous filenames on non-safe items (installers, backups, old projects)
+Up to 30 of the top suggestions are reviewed (the manifest sent is capped at 15). Paths are sent with your home
+folder collapsed to `~`; file contents are never sent.
 
-Haiku returns overrides with improved classifications. AI-enhanced items marked with ✦.
+The AI is an *advisor*, not an authority — enforced in code and unit-tested:
+- it can **drop** a suggestion or make it **more cautious**, never less
+- it can never raise a confidence score (so it cannot unlock *Permanent Delete*)
+- extra paths it proposes must exist, pass the same deletion safety gate, are never "safe" and are never pre-staged
+- model text is sanitised before it is shown; a truncated reply still yields all complete elements
+
+AI-enhanced items are marked ✦.
 
 **Staging board UX:**
 - Safe items auto-staged on open
 - Active-process containers confidence-capped at 45 (never auto-stage)
 - Move to Trash button (always recoverable)
-- Permanent delete button — only for items with confidence ≥ 90%, requires typing "DELETE"
+- Permanent delete button — only for items with confidence ≥ 90% (in practice: caches untouched for 2+ years),
+  requires typing "DELETE"
 - Retry logic: strips `chflags nouchg` + `xattr -cr` before second attempt
-- Kills container-owning process before trashing (handles permission errors)
+- App containers are classified "be careful", never auto-staged, and never force-closed — if an app is using
+  one you are told to quit it
 
 ---
 
@@ -155,41 +174,35 @@ Haiku returns overrides with improved classifications. AI-enhanced items marked 
 
 ```
 MacGuard/
-├── main.swift                  # AppDelegate, NSStatusBar setup, window management
-├── ContentView.swift           # Sidebar navigation (AppSection enum, 5 tabs)
-│
-├── Activity Monitor
-│   ├── ProcessMonitor.swift    # ps-based polling, two-sample delta CPU, sparkline history
-│   └── ProcessMonitorView.swift
-│
-├── Uninstaller
-│   ├── AppUninstaller.swift    # 5-phase deletion engine, 789 lines
-│   └── UninstallerView.swift
-│
-├── Login Items
-│   ├── LoginItemsManager.swift # sfltool dumpbtm parser + directory scan fallback
-│   ├── LoginItemsView.swift
-│   └── LoginItemManager.swift  # MacGuard's own login item (SMAppService.mainApp)
-│
-├── Startup Impact
-│   ├── StartupScorer.swift     # Heuristic + live scoring engine
-│   └── StartupImpactView.swift
-│
-├── Disk Analyzer + Smart Cleanup
-│   ├── Diskanalyzer.swift      # Two-pass scanner, du subprocess, concurrent sizing
-│   ├── Diskanalyzerview.swift  # Chart, list, breadcrumbs, cleanup sheet trigger
-│   ├── CleanupEngine.swift     # Rule-based classifier, confidence scoring, trash/delete
-│   ├── CleanupView.swift       # Staging board UI, permanent delete confirmation
-│   └── CleanupAI.swift         # Haiku integration, precision filter, merge logic
-│
-├── Menu Bar
-│   ├── MenuBarController.swift # NSStatusItem, NSPopover (.applicationDefined behavior)
-│   └── MenuBarView.swift       # Popover UI, stats, process rows, settings
-│
-└── Shared
-    ├── SettingsManager.swift   # UserDefaults-backed singleton
-    ├── NotificationManager.swift
-    └── SparklineView.swift     # Path-based sparkline with gradient fill
+├── Package.swift
+├── Resources/Info.plist           # bundle identity (LSUIElement menu-bar app)
+├── scripts/
+│   ├── build_app.sh               # builds MacGuard.app (bundle + ad-hoc codesign)
+│   ├── portable_check.sh          # compiles + tests the Foundation-only logic (works on Linux too)
+│   └── ci.sh
+├── Sources/MacGuard/
+│   ├── main.swift                 # AppDelegate, main menu, windows, activation policy
+│   ├── MenuBarController.swift    # NSStatusItem, NSPopover (+ right-click menu)
+│   ├── Logic/                     # Foundation-only, unit-tested anywhere:
+│   │   ├── ProcessParsing.swift   #   ps parsing, system CPU/memory math, auto-kill policy
+│   │   ├── BTMParsing.swift       #   `sfltool dumpbtm` parser
+│   │   ├── AppIndex.swift         #   bundle-id → .app index
+│   │   ├── LeftoverMatching.swift #   which files belong to an uninstalled app
+│   │   ├── UninstallScript.swift  #   deletion safety gate + root deletion script
+│   │   ├── LaunchctlScripts.swift #   root scripts for LaunchDaemons
+│   │   ├── CleanupModel/Rules/AIMerge.swift   # Smart Cleanup rules + AI safety clamps
+│   │   └── AppLog.swift
+│   ├── ProcessRunner.swift        # subprocess runner (timeouts, cancellation, admin scripts)
+│   ├── ProcessMonitor.swift / ProcessMonitorView.swift / ProcessInspector.swift
+│   ├── AppUninstaller.swift / UninstallerView.swift
+│   ├── LoginItemsManager.swift / LoginItemsView.swift / LoginItemManager.swift (launch-at-login)
+│   ├── StartupScorer.swift / StartupImpactView.swift / StartupImpactInspector.swift
+│   ├── Diskanalyzer.swift / Diskanalyzerview.swift / DiskItemInspector.swift
+│   ├── CleanupEngine.swift / CleanupAI.swift / Cleanupview.swift
+│   └── SettingsManager / SettingsView / NotificationManager / KeychainItem / DesignSystem …
+└── Tests/MacGuardTests/
+    ├── Portable/…                 # run by scripts/portable_check.sh (Linux or macOS)
+    └── …                          # need macOS (SMAppService, AppKit)
 ```
 
 ---
@@ -197,22 +210,29 @@ MacGuard/
 ## Technical Decisions
 
 ### CPU Measurement
-`ps -axo pcpu=` gives a **lifetime average** since process start — useless for real-time monitoring. MacGuard uses `ps -axo pid=,time=,rss=,nlwp=,user=,comm=` to get cumulative CPU seconds, stores them per PID, then computes:
+`ps -axo pcpu=` gives a **lifetime average** since process start — useless for real-time monitoring. MacGuard uses `ps -axo pid=,time=,rss=,wq=,uid=,comm=` to get cumulative CPU seconds, stores them per PID, then computes:
 
 ```
-cpu% = (delta_cpu_seconds / elapsed_wall_seconds / cpu_count) × 100
+cpu% = (delta_cpu_seconds / elapsed_wall_seconds) × 100      # % of one core, like Activity Monitor
 ```
 
-This matches Activity Monitor's values. First poll always shows 0% (no previous sample) — accurate values appear from the second poll (2 seconds later).
+(`uid=` rather than `user=` because macOS truncates user names to 8 characters; `nlwp` is a Linux keyword and does not exist on macOS.)
+First poll always shows 0% (no previous sample) — accurate values appear from the second poll. Machine-wide CPU comes
+from `host_statistics(HOST_CPU_LOAD_INFO)` deltas and memory from `host_statistics64` (App + Wired + Compressed).
 
 ### Privilege Escalation
-`NSAppleScript` + `do shell script ... with administrator privileges`. **Not** migrated to `SMJobBless` (deprecated) or `SMAppService` (requires System Settings approval UX). Migrate only when:
+A private (0700) temp script is run through `/usr/bin/osascript` with `do shell script … with administrator privileges`
+(`mkstemps`, not `mkstemp` — a template ending in `.sh` makes `mkstemp` fail, which silently broke every admin action
+in earlier versions). The wrapper is `bash script; rc=$?; rm -f script; exit $rc`, so a failing script is a failing
+action. A child process is used instead of `NSAppleScript` because it can be awaited, timed out and cancelled and
+is not tied to a thread. Admin rights are requested only when something genuinely cannot be done as the user.
+**Not** migrated to `SMJobBless` (deprecated) or `SMAppService` (requires System Settings approval UX). Migrate only when:
 - Adding App Sandbox entitlement
 - Submitting to App Store
 - Wanting a persistent root helper (avoids re-prompting per uninstall)
 
 ### Popover Anchoring
-`NSPopover.behavior = .applicationDefined`. After `popover.show(relativeTo:of:preferredEdge:)`, **never call `makeKey()`** on the popover's window — it detaches the popover from its anchor and floats it to screen centre.
+`NSPopover.behavior = .transient`, with `popover.delegate` assigned so fast polling follows the popover's real visibility. After `popover.show(relativeTo:of:preferredEdge:)`, **never call `makeKey()`** on the popover's window — it detaches the popover from its anchor and floats it to screen centre.
 
 ### Translocation Resolution
 `SecTranslocateCreateOriginalPathForURL` is explicitly unsupported for third-party use. MacGuard uses `realpath()` syscall which resolves the bind-mount macOS uses for Gatekeeper App Translocation.
@@ -221,10 +241,12 @@ This matches Activity Monitor's values. First poll always shows 0% (no previous 
 Every approach — `dump-keychain`, `find-generic-password`, `SecItemCopyMatching` — can trigger macOS auth prompts. No CLI or framework path reads keychain entries without risking a prompt. The keychain advisory was removed entirely.
 
 ### Login Items `onAppear` Guard
-SwiftUI's `onAppear` fires on every sidebar selection change. Login Items loads only once:
+SwiftUI's `onAppear` fires on every sidebar selection change, and the sidebar re-creates the detail view each
+time. The Login Items / Startup / Uninstaller / Disk / Cleanup models are therefore shared singletons and the
+views only load when nothing has been loaded yet:
 ```swift
 .onAppear {
-    if manager.items.isEmpty && !manager.isLoading { manager.refresh() }
+    if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
 }
 ```
 
@@ -239,7 +261,7 @@ Uses `private var scanGeneration: Int` incremented on each new scan. Every async
 ## Requirements
 
 - macOS 13.0+
-- Xcode 15+
+- Xcode 15+ (or just the Command Line Tools: `xcode-select --install`)
 - Swift 5.9+
 - Anthropic API key (optional — required only for Smart Cleanup AI enhancement)
 
@@ -248,41 +270,37 @@ Uses `private var scanGeneration: Int` incremented on each new scan. Every async
 ## Building
 
 ```bash
-# Clone
-git clone https://github.com/yourusername/MacGuard.git
+git clone https://github.com/reucodec07/MacGuard.git
 cd MacGuard
 
-# Build release
-swift build -c release
-
-# Install
-cp .build/release/MacGuard /Applications/MacGuard.app/Contents/MacOS/MacGuard
-xattr -cr /Applications/MacGuard.app
-codesign --force --deep --sign - /Applications/MacGuard.app
-
-# Launch
-open /Applications/MacGuard.app
+scripts/build_app.sh --run          # builds build/MacGuard.app (release, ad-hoc signed) and launches it
+scripts/build_app.sh --install      # …and copies it to /Applications
+UNIVERSAL=1 scripts/build_app.sh    # arm64 + x86_64
 ```
 
-### API Key Setup (Smart Cleanup AI)
+**Run the app bundle, not the bare binary.** `swift run` / `.build/release/MacGuard` has no `Info.plist` and no
+bundle identifier, so macOS notifications, "Launch at login" (`SMAppService`) and Keychain access control cannot
+work from it. `build_app.sh` wraps the binary in a proper `.app` (`Resources/Info.plist`) and signs it ad hoc.
 
-Open `Diskanalyzerview.swift` and replace the placeholder:
+Because the signature is ad hoc it changes on every build, so macOS may ask again whether MacGuard may use its
+Keychain item after you rebuild. Sign with a stable identity (`SIGN_IDENTITY="Developer ID Application: …"`) to avoid that.
 
-```swift
-cleanupEngine.analyse(
-    rootURL:  analyzer.rootURL ?? ...,
-    allItems: analyzer.items,
-    apiKey:   "sk-ant-YOUR-KEY-HERE"   // ← replace this
-)
-```
+### Permissions you may be asked for
+- **Full Disk Access** (System Settings ▸ Privacy & Security) — complete Login Items (BTM) data, and scanning
+  folders such as `~/Library/Mail`. Everything still works without it, with less detail.
+- **Administrator password** — only when something truly needs root (LaunchDaemons, files in `/Library`).
+- **Notifications** — only if you enable CPU/RAM alerts.
 
-For production, load from Keychain instead of hardcoding:
-```swift
-// Store once
-try? KeychainItem(service: "MacGuard", account: "anthropic-key").saveItem(apiKey)
+### Smart Cleanup AI key
+Open **Settings ▸ AI Insights**, paste your Anthropic API key, and leave *Remember API Key* on to store it in the
+macOS Keychain (turn it off to keep it in memory only). No source edits are needed. Leave the key empty to use
+only the on-device rule engine.
 
-// Load
-let apiKey = try? KeychainItem(service: "MacGuard", account: "anthropic-key").readItem()
+### Tests
+
+```bash
+swift test                      # full suite (macOS)
+scripts/portable_check.sh       # Foundation-only logic: parsers, safety gates, process runner — runs on Linux too
 ```
 
 ---
@@ -298,7 +316,9 @@ let apiKey = try? KeychainItem(service: "MacGuard", account: "anthropic-key").re
 | Network Extensions | Require manual removal in System Settings |
 | APFS snapshots | Deleted files remain recoverable until snapshot expires — user warned |
 | Local Items keychain | Not accessible via any API without user-facing auth prompt |
-| `NSAppleScript` escalation | Not App Sandbox-safe — see Technical Decisions above |
+| Administrator scripts | `osascript` escalation is not App Sandbox-safe — see Technical Decisions above |
+| App icon | Drawn at runtime (Dock / About); the `.app` has no `.icns`, so Finder shows a generic icon |
+| Login at launch | The main window opens whenever MacGuard starts, including at login |
 
 ---
 
@@ -330,6 +350,8 @@ See comments marked `// PRIVILEGE ESCALATION NOTE:` in `AppUninstaller.swift`. T
 - Every edge case listed in the Uninstaller table should remain covered
 - Test on both Intel and Apple Silicon if possible
 - `swift build -c release` must pass with zero warnings
+- Put new parsing / policy / safety logic in `Sources/MacGuard/Logic/` (Foundation only) with a test in
+  `Tests/MacGuardTests/Portable/`, and keep `scripts/portable_check.sh` green
 
 ---
 
@@ -341,4 +363,4 @@ MIT License — see LICENSE file.
 
 ## Acknowledgements
 
-Built with Swift, SwiftUI, and AppKit. AI cleanup enhancement powered by [Claude Haiku](https://anthropic.com) (Anthropic). No third-party dependencies.
+Built with Swift, SwiftUI, and AppKit. AI cleanup enhancement powered by Claude (Anthropic). No third-party dependencies.

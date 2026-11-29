@@ -3,8 +3,8 @@ import AppKit
 
 struct DiskAnalyzerView: View {
     @State private var searchText = ""
-    @StateObject private var analyzer      = DiskAnalyzer()
-    @StateObject private var cleanupEngine = CleanupEngine()
+    @ObservedObject private var analyzer      = DiskAnalyzer.shared
+    @ObservedObject private var cleanupEngine = CleanupEngine.shared
     @State private var showFilePicker      = false
     @State private var showCleanup         = false
     @State private var hoveredID:          UUID?
@@ -67,8 +67,7 @@ struct DiskAnalyzerView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
-                _ = url.startAccessingSecurityScopedResource()
-                analyzer.scan(url)
+                analyzer.scan(url)      // scan() manages security-scoped access itself
             }
         }
         .sheet(isPresented: $showCleanup) {
@@ -142,6 +141,8 @@ struct DiskAnalyzerView: View {
             Button("Home Folder") { analyzer.scan(FileManager.default.homeDirectoryForCurrentUser) }
             Button("Downloads") { analyzer.scan(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")) }
             Button("Documents") { analyzer.scan(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents")) }
+            Button("Desktop") { analyzer.scan(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")) }
+            Button("~/Library") { analyzer.scan(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")) }
             Divider()
             Button("/Applications") { analyzer.scan(URL(fileURLWithPath: "/Applications")) }
         } label: {
@@ -405,9 +406,22 @@ struct DiskAnalyzerView: View {
             Image(systemName: "tray")
                 .font(.system(size: 64))
                 .foregroundColor(.secondary.opacity(0.1))
-            Text("No content found")
+            Text(analyzer.rootURL == nil ? "Choose a folder to begin" : "No content found")
                 .font(.headline)
                 .foregroundColor(.secondary)
+            if analyzer.rootURL != nil && !analyzer.progress.isEmpty {
+                Text(analyzer.progress)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            if analyzer.progress.contains("Full Disk Access") {
+                Button("Open Privacy Settings") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                }
+                .buttonStyle(.bordered)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 400)
     }
@@ -546,7 +560,6 @@ struct ChartBar: View {
             RoundedRectangle(cornerRadius: 5)
                 .fill(isHovered && !item.isPending ? barColor.opacity(0.06) : Color.clear)
         )
-        .cursor(item.isDir && !item.isPackage && !item.isPending ? .pointingHand : .arrow)
     }
 }
 
@@ -898,10 +911,3 @@ struct LegendDot: View {
     }
 }
 
-extension View {
-    func cursor(_ cursor: NSCursor) -> some View {
-        onHover { inside in
-            if inside { cursor.push() } else { NSCursor.pop() }
-        }
-    }
-}
