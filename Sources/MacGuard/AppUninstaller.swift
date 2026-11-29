@@ -1,13 +1,13 @@
 import Foundation
-import Security
+import AppKit
 import Darwin
 
 // MARK: — Types
 
 enum FileDeletability {
-    case normal         // ~/Library — no admin
-    case needsAdmin     // /Library, /private — admin
-    case launchService  // LaunchAgent/Daemon — launchctl unload first
+    case normal         // user can delete it directly
+    case needsAdmin     // owned by root / protected directory
+    case launchService  // LaunchAgent/Daemon — unload before deleting
     case sipProtected   // /System, /usr/bin — immovable
 }
 
@@ -20,16 +20,22 @@ struct PreflightIssue {
 }
 
 struct AppBundle: Identifiable, Hashable {
-    let id       = UUID()
+    var id       = UUID()
     let name:              String
     let path:              URL   // as found (may be translocated)
     let realPath:          URL   // canonical path via realpath()
     let bundleID:          String
-    let appSize:           Int64
+    var appSize:           Int64
     let isTranslocated:    Bool
     let isOnReadOnlyVolume: Bool
     static func == (l: AppBundle, r: AppBundle) -> Bool { l.id == r.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    /// MacGuard must never be able to uninstall itself.
+    var isMacGuardItself: Bool {
+        if let own = Bundle.main.bundleIdentifier, own.lowercased() == bundleID.lowercased() { return true }
+        return realPath.standardizedFileURL.path == Bundle.main.bundleURL.standardizedFileURL.path
+    }
 }
 
 struct RelatedFile: Identifiable {
@@ -41,14 +47,18 @@ struct RelatedFile: Identifiable {
     let isSymlink:      Bool
     let hardLinkCount:  Int
     let isICloudEvicted: Bool
+    let canDeleteWithoutAdmin: Bool
+    let strength:       MatchStrength
 
     var label:     String { url.lastPathComponent }
     var sizeLabel: String { RelatedFile.formatSize(size) }
 
-    var requiresAdmin:   Bool { deletability == .needsAdmin || deletability == .launchService }
+    var canBeDeleted:    Bool { deletability != .sipProtected && !isICloudEvicted }
+    /// Admin is only needed when the current user genuinely cannot delete the item. (LaunchAgents in
+    /// ~/Library used to be flagged as needing admin just because they are launch services.)
+    var requiresAdmin:   Bool { canBeDeleted && !canDeleteWithoutAdmin }
     var isSIPProtected:  Bool { deletability == .sipProtected }
     var isLaunchService: Bool { deletability == .launchService }
-    var canBeDeleted:    Bool { deletability != .sipProtected && !isICloudEvicted }
     // Hard-linked files: deleting one path frees nothing if other links exist
     var spaceSaved:      Int64 { hardLinkCount > 1 ? 0 : size }
 
@@ -66,42 +76,81 @@ struct RelatedFile: Identifiable {
     }
 }
 
-// MARK: — AppUninstaller
+// MARK: — Low-level helpers (nonisolated, usable from any thread)
 
-@MainActor
-class AppUninstaller: ObservableObject {
-    @Published var installedApps:         [AppBundle]      = []
-    @Published var relatedFiles:          [RelatedFile]    = []
-    @Published var selectedApp:           AppBundle?
-    @Published var isScanning             = false
-    @Published var isFindingFiles         = false
-    @Published var statusMessage          = ""
-    @Published var vendorUninstallerURL:  URL?
-    @Published var advisoryWarnings:      [String]         = []
-    @Published var preflightIssues:       [PreflightIssue] = []
+enum FileProbe {
+    static func lstatInfo(_ path: String) -> (exists: Bool, isSymlink: Bool, nlink: Int) {
+        var st = Darwin.stat()
+        guard lstat(path, &st) == 0 else { return (false, false, 0) }
+        let isLink = (st.st_mode & S_IFMT) == S_IFLNK
+        return (true, isLink, Int(st.st_nlink))
+    }
 
-    // Cache for pkgutil --file-info (only populated for sharedLibPaths entries)
-    private var sharedFileCache: [String: Bool] = [:]
+    /// realpath() resolves the bind-mount macOS uses for Gatekeeper App Translocation.
+    /// (SecTranslocateCreateOriginalPathForURL is unsupported for third-party use.)
+    static func resolveTranslocation(_ url: URL) -> (resolved: URL, isTranslocated: Bool) {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if realpath(url.path, &buf) != nil {
+            let resolved = URL(fileURLWithPath: String(cString: buf))
+            return (resolved, url.path.contains("AppTranslocation") && resolved.path != url.path)
+        }
+        return (url, url.path.contains("AppTranslocation"))
+    }
 
-    private let sharedDirs: Set<String> = [
-        "/Library", "/Library/Application Support", "/Library/Caches",
-        "/Library/Preferences", "/Library/LaunchAgents", "/Library/LaunchDaemons",
-        "/Library/Group Containers", "/Library/Containers",
-        "/Library/PrivilegedHelperTools", "/Library/Extensions",
-        "/private", "/private/var", "/private/var/folders",
-        "/private/var/db", "/private/var/db/receipts",
-        "/usr", "/usr/local", "/System"
-    ]
+    /// statfs() is a fast syscall compared to invoking `diskutil info`.
+    static func isOnReadOnlyVolume(_ path: String) -> Bool {
+        var st = statfs()
+        guard statfs(path, &st) == 0 else { return false }
+        return (st.f_flags & UInt32(MNT_RDONLY)) != 0
+    }
 
-    // Only do pkgutil --file-info cross-reference for these paths (expensive)
-    private let sharedLibPaths = ["/Library/Frameworks", "/Library/ColorSync", "/Library/Fonts"]
+    static func isICloudEvicted(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]) else { return false }
+        return vals.ubiquitousItemDownloadingStatus == .notDownloaded
+    }
 
-    private let sipRoots = [
-        "/System/", "/usr/bin/", "/usr/sbin/", "/usr/lib/",
-        "/bin/", "/sbin/", "/Library/SystemExtensions/"
-    ]
+    /// Size on disk in bytes. `du` is far quicker than walking the tree with FileManager and,
+    /// because ProcessRunner drains stderr, cannot hang on "permission denied" noise.
+    static func size(of path: String) async -> Int64 {
+        let (exists, isLink, _) = lstatInfo(path)
+        guard exists else { return 0 }
+        if isLink {
+            return (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 ?? 0
+        }
+        let res = await ProcessRunner.shared.run("/usr/bin/du", ["-sk", path], timeout: 30)
+        if let first = res.stdout.split(whereSeparator: { $0 == "\t" || $0 == " " }).first, let kb = Int64(first) {
+            return kb * 1024
+        }
+        return (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 ?? 0
+    }
 
-    private let userLocations = [
+    static var lsregisterPath: String {
+        [
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+        ].first { FileManager.default.fileExists(atPath: $0) } ?? ""
+    }
+}
+
+// MARK: — Leftover scanning (runs entirely off the main thread)
+
+struct LeftoverScanResult {
+    var files: [RelatedFile] = []
+    var warnings: [String] = []
+    var vendorUninstaller: URL?
+    var pkgIDs: [String] = []
+}
+
+private final class ScanState {
+    var seen = Set<String>()
+    var found: [RelatedFile] = []
+    var warnings: [String] = []
+    var sharedCache: [String: Bool] = [:]
+}
+
+enum LeftoverScanner {
+
+    private static let userLocations = [
         "Library/Application Support", "Library/Caches",
         "Library/Preferences",         "Library/Logs",
         "Library/Containers",          "Library/Group Containers",
@@ -118,7 +167,7 @@ class AppUninstaller: ObservableObject {
         "Library/PDF Services",
     ]
 
-    private let systemLocations = [
+    private static let systemLocations = [
         "/Library/Application Support",  "/Library/Caches",
         "/Library/Preferences",          "/Library/Logs",
         "/Library/LaunchAgents",         "/Library/LaunchDaemons",
@@ -128,156 +177,340 @@ class AppUninstaller: ObservableObject {
         "/Library/Security/SecurityAgentPlugins",
     ]
 
-    nonisolated private var lsregisterPath: String {
-        [
-            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-            "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
-        ].first { FileManager.default.fileExists(atPath: $0) } ?? ""
-    }
+    // Only do pkgutil --file-info cross-reference for these paths (expensive)
+    private static let sharedLibPaths = ["/Library/Frameworks", "/Library/ColorSync", "/Library/Fonts"]
 
-    // MARK: — Translocation Resolution
-    // SecTranslocateCreateOriginalPathForURL is explicitly unsupported for third-party use.
-    // We use realpath() which resolves the bind-mount macOS uses for translocation,
-    // with a quarantine xattr parse as a diagnostic fallback.
-    nonisolated private func resolveTranslocation(_ url: URL) -> (resolved: URL, isTranslocated: Bool) {
-        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        if realpath(url.path, &buf) != nil {
-            let resolved = URL(fileURLWithPath: String(cString: buf))
-            let isTranslocated = url.path.contains("AppTranslocation") &&
-                                 resolved.path != url.path
-            return (resolved, isTranslocated)
+    static func scan(app: AppBundle, installedBundleIDs: Set<String>) async -> LeftoverScanResult {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let scanBase = app.realPath
+        let matcher = LeftoverMatcher(appName: app.name, bundleID: app.bundleID, installedBundleIDs: installedBundleIDs)
+        let state = ScanState()
+        var result = LeftoverScanResult()
+
+        // Vendor uninstaller check
+        result.vendorUninstaller = [
+            "Contents/Resources/uninstall.sh", "Contents/Resources/Uninstall.sh",
+            "Contents/Resources/uninstaller.sh",
+            "Contents/Resources/Uninstaller.app", "Contents/Resources/Uninstall.app",
+        ].map { scanBase.appendingPathComponent($0) }
+         .first { fm.fileExists(atPath: $0.path) }
+
+        // Layer 1: directory scan of the usual Library locations (one level, strict name matching)
+        var locations = userLocations.map { "\(home)/\($0)" } + systemLocations
+        // Per-user temp/cache dirs (…/var/folders/xx/yyyy/{C,T}) — found via getconf, not a blind mdfind.
+        for key in ["DARWIN_USER_CACHE_DIR", "DARWIN_USER_TEMP_DIR"] {
+            let out = await ProcessRunner.shared.run("/usr/bin/getconf", [key], timeout: 5).stdout
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.hasPrefix("/") { locations.append(out) }
         }
-        // realpath failed — check quarantine xattr to at least flag it
-        let isTranslocated = url.path.contains("AppTranslocation")
-        return (url, isTranslocated)
+        for loc in locations {
+            let source = loc.hasPrefix(home) ? "~/Library" : (loc.hasPrefix("/private/var/folders") || loc.hasPrefix("/var/folders") ? "Temp Cache" : "/Library")
+            guard let items = try? fm.contentsOfDirectory(atPath: loc) else { continue }
+            for name in items {
+                guard let strength = matcher.strength(of: name) else { continue }
+                await consider(URL(fileURLWithPath: loc).appendingPathComponent(name), source: source,
+                               strength: strength, app: app, home: home, state: state)
+            }
+        }
+
+        // Layer 2: Spotlight name search (finds things in unusual sub-folders), same strict matcher
+        for base in ["\(home)/Library", "/Library"] {
+            let stdout = await ProcessRunner.shared.run("/usr/bin/mdfind", ["-onlyin", base, "-name", app.name], timeout: 20).stdout
+            for p in stdout.nonEmptyLines {
+                let url = URL(fileURLWithPath: p)
+                guard let strength = matcher.strength(of: url.lastPathComponent) else { continue }
+                await consider(url, source: "Spotlight", strength: strength, app: app, home: home, state: state)
+            }
+        }
+
+        // Layer 3: installer receipts
+        let bid = app.bundleID.lowercased()
+        if bid.count >= 5, bid.contains(".") {
+            let allPkgs = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--pkgs"], timeout: 20).stdout.nonEmptyLines
+            let owned = allPkgs.filter { $0.lowercased() == bid || $0.lowercased().hasPrefix(bid + ".") }
+            for pkgID in owned {
+                result.pkgIDs.append(pkgID)
+                let info = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--pkg-info", pkgID], timeout: 10).stdout
+                let root = PkgReceipt.installRoot(fromPkgInfo: info)
+                let files = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--files", pkgID], timeout: 30).stdout.nonEmptyLines
+                for rel in files {
+                    let abs = PkgReceipt.absolutePath(root: root, relative: rel)
+                    guard let strength = matcher.strength(of: (abs as NSString).lastPathComponent) else { continue }
+                    await consider(URL(fileURLWithPath: abs), source: "Package (\(pkgID))", strength: strength,
+                                   app: app, home: home, state: state)
+                }
+            }
+        }
+
+        // Nested results (a folder *and* files inside it) double-count and double-delete: keep outermost.
+        let paths = Set(state.found.map { $0.url.path })
+        let outermost = state.found.filter { file in
+            var parent = (file.url.path as NSString).deletingLastPathComponent
+            while parent.count > 1 {
+                if paths.contains(parent) { return false }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+            return true
+        }
+        result.files = outermost.sorted {
+            if $0.isSIPProtected != $1.isSIPProtected { return !$0.isSIPProtected }
+            return $0.size > $1.size
+        }
+        let advice = await advisories(for: app, home: home)
+        result.warnings = state.warnings + advice
+        return result
     }
 
-    // MARK: — Read-only volume check
-    // statfs() is a fast syscall compared to invoking `diskutil info`
-    nonisolated private func isOnReadOnlyVolume(_ url: URL) -> Bool {
-        var st = statfs()
-        guard statfs(url.path, &st) == 0 else { return false }
-        return (st.f_flags & UInt32(MNT_RDONLY)) != 0
+    private static func consider(_ url: URL, source: String, strength: MatchStrength,
+                                 app: AppBundle, home: String, state: ScanState) async {
+        let path = url.path
+        let info = FileProbe.lstatInfo(path)
+        // SIP-protected paths are still *listed* (greyed out, never deleted); everything else must pass
+        // the same safety gate that guards the deletion itself.
+        let isSIP = LeftoverPaths.isSIPProtected(path)
+        guard info.exists,
+              !state.seen.contains(path),
+              !path.hasPrefix(app.realPath.path),
+              url.pathExtension != "app",                       // another install of an app is not a leftover
+              isSIP || UninstallSafety.isSafeDeletionTarget(path, home: home) else { return }
+
+        if await isSharedByOtherPackages(url, bundleID: app.bundleID, state: state) {
+            state.warnings.append("⚠️ Shared lib skipped (other apps use it): \(url.lastPathComponent)")
+            return
+        }
+
+        let isCloud = FileProbe.isICloudEvicted(url)
+        if isCloud {
+            state.warnings.append("☁️ iCloud evicted placeholder: \(url.lastPathComponent) — delete from iCloud.com or re-download first")
+        }
+        state.seen.insert(path)
+
+        let deletability: FileDeletability
+        if LeftoverPaths.isSIPProtected(path) {
+            deletability = .sipProtected
+        } else if path.contains("/LaunchAgents/") || path.contains("/LaunchDaemons/") {
+            deletability = .launchService
+        } else if FileManager.default.isDeletableFile(atPath: path) {
+            deletability = .normal
+        } else {
+            deletability = .needsAdmin
+        }
+
+        state.found.append(RelatedFile(
+            url:                   url,
+            size:                  await FileProbe.size(of: path),
+            source:                source,
+            deletability:          deletability,
+            isSymlink:             info.isSymlink,
+            hardLinkCount:         info.nlink,
+            isICloudEvicted:       isCloud,
+            canDeleteWithoutAdmin: FileManager.default.isDeletableFile(atPath: path),
+            strength:              strength
+        ))
     }
 
-    nonisolated private func lstatInfo(_ url: URL) -> (exists: Bool, isSymlink: Bool, nlink: Int) {
-        var st = Darwin.stat()
-        guard lstat(url.path, &st) == 0 else { return (false, false, 0) }
-        let isLink = (st.st_mode & S_IFMT) == S_IFLNK
-        return (true, isLink, Int(st.st_nlink))
-    }
-
-    // MARK: — iCloud eviction via Foundation API (no subprocess, no xattr syscall)
-    private func isICloudEvicted(_ url: URL) -> Bool {
-        guard let vals = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
-        else { return false }
-        return vals.ubiquitousItemDownloadingStatus == .notDownloaded
-    }
-
-    // MARK: — Shared lib cross-reference
-    // Only called for files under sharedLibPaths — cached to avoid N subprocess spawns
-    private func isSharedByOtherPackages(_ url: URL, appBundleID: String) async -> Bool {
+    // Only for files under sharedLibPaths — cached to avoid N subprocess spawns
+    private static func isSharedByOtherPackages(_ url: URL, bundleID: String, state: ScanState) async -> Bool {
         let path = url.path
         guard sharedLibPaths.contains(where: { path.hasPrefix($0) }) else { return false }
-        if let cached = sharedFileCache[path] { return cached }
+        if let cached = state.sharedCache[path] { return cached }
 
-        let info      = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--file-info", path]).stdout
-        let pkgLines  = info.components(separatedBy: "\n").filter { $0.contains("pkgid:") }
-        var isShared  = pkgLines.count > 1
-
+        let info     = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--file-info", path], timeout: 10).stdout
+        let pkgLines = info.components(separatedBy: "\n").filter { $0.contains("pkgid:") }
+        var isShared = pkgLines.count > 1
         if !isShared, let line = pkgLines.first {
-            let owner = line.replacingOccurrences(of: "pkgid:", with: "")
-                .trimmingCharacters(in: .whitespaces)
-            let terms = appBundleID.lowercased().components(separatedBy: ".")
-            isShared  = !terms.contains(where: { owner.lowercased().contains($0) })
+            let owner = line.replacingOccurrences(of: "pkgid:", with: "").trimmingCharacters(in: .whitespaces).lowercased()
+            isShared = !owner.contains(bundleID.lowercased())
         }
-        await MainActor.run { sharedFileCache[path] = isShared }
+        state.sharedCache[path] = isShared
         return isShared
     }
 
-    // MARK: — Classification
-    private func classify(_ url: URL) -> FileDeletability {
-        let path = url.path
-        if sipRoots.contains(where: { path.hasPrefix($0) }) { return .sipProtected }
-        if path.contains("/LaunchAgents/") || path.contains("/LaunchDaemons/") {
-            return .launchService
-        }
-        if path.hasPrefix("/Library") || path.hasPrefix("/private") ||
-           path.hasPrefix("/usr/local") || path.hasPrefix("/var") {
-            return .needsAdmin
-        }
-        return .normal
-    }
+    /// Things MacGuard cannot (or should not) automate: shown as advice, never acted on.
+    private static func advisories(for app: AppBundle, home: String) async -> [String] {
+        var warnings: [String] = []
+        let name = app.name.lowercased()
+        let bid = app.bundleID.lowercased()
 
-    // MARK: — Search terms
-    // stopWords does NOT include "helper"/"daemon"/"agent" — they identify the app
-    nonisolated private func buildTerms(for app: AppBundle) -> Set<String> {
-        let stopWords: Set<String> = [
-            "com", "app", "the", "inc", "ltd", "org", "net",
-            "co", "io", "dev", "mac", "apple", "microsoft", "google", "adobe"
-        ]
-        let bidParts = app.bundleID
-            .components(separatedBy: ".")
-            .map    { $0.lowercased() }
-            .filter { $0.count > 2 && !stopWords.contains($0) }
-        return Set([app.name.lowercased(), app.bundleID.lowercased()] + bidParts)
+        let netPlist = URL(fileURLWithPath: "/Library/Preferences/SystemConfiguration/preferences.plist")
+        if let prefs = NSDictionary(contentsOf: netPlist),
+           let svcs  = prefs["NetworkServices"] as? NSDictionary {
+            for (_, val) in svcs {
+                if let svc = val as? NSDictionary,
+                   let serviceName = svc["UserDefinedName"] as? String,
+                   serviceName.lowercased().contains(name) || serviceName.lowercased().contains(bid) {
+                    warnings.append("🌐 VPN profile '\(serviceName)': System Settings → Network → remove manually, or:\nsudo networksetup -removenetworkservice '\(serviceName)'")
+                }
+            }
+        }
+
+        warnings.append("🔒 Privacy permissions (Camera/Mic/Full Disk Access) will be reset automatically via tccutil.")
+
+        let btmDump = await ProcessRunner.shared.run("/usr/bin/sfltool", ["dumpbtm"], timeout: 10).stdout
+        let registered = BTMParser.parse(btmDump).contains { entry in
+            let id = entry.cleanIdentifier.lowercased()
+            return id == bid || id.hasPrefix(bid + ".") || entry.resolvedPath.hasPrefix(app.realPath.path + "/")
+        }
+        if registered {
+            warnings.append(
+                "⚙️ Login Item registered for \(app.name) in the BTM database.\n" +
+                "MacGuard cannot unregister another app's SMAppService entries. " +
+                "Manual fix: System Settings ▸ General ▸ Login Items, or sudo sfltool resetbtm (clears ALL apps — use with care, requires restart).")
+        }
+
+        if let dock = NSDictionary(contentsOf: URL(fileURLWithPath: "\(home)/Library/Preferences/com.apple.dock.plist")),
+           let pApps = dock["persistent-apps"] as? [[String: Any]] {
+            let inDock = pApps.contains { item in
+                if let td = item["tile-data"] as? [String: Any],
+                   let fd = td["file-data"]  as? [String: Any],
+                   let us = fd["_CFURLString"] as? String {
+                    return us.lowercased().contains(app.path.lastPathComponent.lowercased())
+                }
+                return false
+            }
+            if inDock { warnings.append("🖥 Dock entry found — right-click the broken icon → Options → Remove from Dock after uninstall.") }
+        }
+
+        warnings.append("🔔 Notification Center ghost entry will clear on next login.")
+        return warnings
     }
+}
+
+// MARK: — AppUninstaller
+
+@MainActor
+class AppUninstaller: ObservableObject {
+    /// Shared so the selected app and scan results survive switching tabs.
+    static let shared = AppUninstaller()
+
+    @Published var installedApps:         [AppBundle]      = []
+    @Published var relatedFiles:          [RelatedFile]    = []
+    @Published var selectedApp:           AppBundle?
+    @Published var isScanning             = false
+    @Published var isFindingFiles         = false
+    @Published var isUninstalling         = false
+    @Published var statusMessage          = ""
+    @Published var vendorUninstallerURL:  URL?
+    @Published var advisoryWarnings:      [String]         = []
+    @Published var preflightIssues:       [PreflightIssue] = []
+    /// Files the user (or the matcher, for weak matches) chose NOT to delete.
+    @Published var excluded:              Set<UUID>        = []
+
+    private var scanGeneration = 0
+    private var fileScanGeneration = 0
+    private var foundPkgIDs: [String] = []
+
+    // MARK: — Selection
+
+    var includedFiles: [RelatedFile] {
+        relatedFiles.filter { $0.canBeDeleted && !excluded.contains($0.id) }
+    }
+    func isIncluded(_ file: RelatedFile) -> Bool { file.canBeDeleted && !excluded.contains(file.id) }
+    func setIncluded(_ file: RelatedFile, _ included: Bool) {
+        if included { excluded.remove(file.id) } else { excluded.insert(file.id) }
+        if let app = selectedApp { updateStatusMessage(for: app) }
+    }
+    func includeAll()  { excluded.removeAll(); if let app = selectedApp { updateStatusMessage(for: app) } }
+    func excludeAll()  { excluded = Set(relatedFiles.map { $0.id }); if let app = selectedApp { updateStatusMessage(for: app) } }
+
+    var hasBlocker: Bool { preflightIssues.contains { $0.severity == .blocker } }
 
     // MARK: — Scan installed apps
+
     func scanApps() {
         guard !isScanning else { return }
         isScanning    = true
         statusMessage = "Scanning applications…"
-        sharedFileCache = [:]
+        scanGeneration += 1
+        let gen = scanGeneration
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self = self else { return }
-            let fm   = FileManager.default
-            let home = fm.homeDirectoryForCurrentUser.path
-            var apps: [AppBundle] = []
+        Task { [weak self] in
+            let apps = await AppUninstaller.listInstalledApps()
+            guard let self = self, gen == self.scanGeneration else { return }
+            self.installedApps = apps
+            self.isScanning    = false
+            self.statusMessage = "\(apps.count) apps found"
 
-            for dir in ["/Applications", "\(home)/Applications"] {
-                let url = URL(fileURLWithPath: dir)
-                guard let items = try? fm.contentsOfDirectory(
-                    at: url, includingPropertiesForKeys: nil) else { continue }
-                for item in items where item.pathExtension == "app" {
-                    let name = item.deletingPathExtension().lastPathComponent
-                    let plist = item.appendingPathComponent("Contents/Info.plist")
-                    var bundleID = "com.\(name.lowercased().replacingOccurrences(of: " ", with: "."))"
-                    if let dict = NSDictionary(contentsOf: plist),
-                       let bid  = dict["CFBundleIdentifier"] as? String { bundleID = bid }
-
-                    // Translocation: realpath() resolves the bind-mount macOS uses
-                    let (realPath, isTranslocated) = self.resolveTranslocation(item)
-
-                    // Read-only volume: statfs() — single syscall, no diskutil subprocess
-                    let readOnly = self.isOnReadOnlyVolume(item)
-
-                    apps.append(AppBundle(
-                        name:               name,
-                        path:               item,
-                        realPath:           realPath,
-                        bundleID:           bundleID,
-                        appSize:            self.sizeOf(url: item),
-                        isTranslocated:     isTranslocated,
-                        isOnReadOnlyVolume: readOnly
-                    ))
+            // Sizes arrive afterwards (in bounded parallel batches) so the list appears immediately.
+            var index = 0
+            let batchSize = 8
+            while index < apps.count {
+                let batch = Array(apps[index..<min(index + batchSize, apps.count)])
+                index += batchSize
+                let sizes = await withTaskGroup(of: (UUID, Int64).self, returning: [(UUID, Int64)].self) { group in
+                    for app in batch {
+                        group.addTask { (app.id, await FileProbe.size(of: app.realPath.path)) }
+                    }
+                    var out: [(UUID, Int64)] = []
+                    for await entry in group { out.append(entry) }
+                    return out
                 }
-            }
-
-            let sorted = apps.sorted { $0.name.lowercased() < $1.name.lowercased() }
-            await MainActor.run {
-                self.installedApps  = sorted
-                self.isScanning     = false
-                self.statusMessage  = "\(sorted.count) apps found"
+                guard gen == self.scanGeneration else { return }
+                for (id, size) in sizes {
+                    if let idx = self.installedApps.firstIndex(where: { $0.id == id }) {
+                        self.installedApps[idx].appSize = size
+                    }
+                    if self.selectedApp?.id == id { self.selectedApp?.appSize = size }
+                }
             }
         }
     }
 
+    nonisolated private static func listInstalledApps() async -> [AppBundle] {
+        let fm   = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var apps: [AppBundle] = []
+
+        // /Applications and ~/Applications, plus one level of sub-folders (/Applications/Utilities,
+        // vendor folders such as "Adobe Photoshop 2024/"). The old scan stopped at the top level.
+        var bundles: [URL] = []
+        for dir in ["/Applications", "\(home)/Applications"] {
+            guard let children = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: dir), includingPropertiesForKeys: [.isDirectoryKey]) else { continue }
+            for child in children {
+                if child.pathExtension == "app" {
+                    bundles.append(child)
+                } else if (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                          let nested = try? fm.contentsOfDirectory(at: child, includingPropertiesForKeys: nil) {
+                    bundles.append(contentsOf: nested.filter { $0.pathExtension == "app" })
+                }
+            }
+        }
+
+        for item in bundles {
+            let name = item.deletingPathExtension().lastPathComponent
+            var bundleID = "com.\(name.lowercased().replacingOccurrences(of: " ", with: "."))"
+            let plist = item.appendingPathComponent("Contents/Info.plist")
+            if let data = try? Data(contentsOf: plist),
+               let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
+               let bid = dict["CFBundleIdentifier"] as? String, !bid.isEmpty { bundleID = bid }
+
+            let (realPath, isTranslocated) = FileProbe.resolveTranslocation(item)
+            apps.append(AppBundle(
+                name:               name,
+                path:               item,
+                realPath:           realPath,
+                bundleID:           bundleID,
+                appSize:            0,
+                isTranslocated:     isTranslocated,
+                isOnReadOnlyVolume: FileProbe.isOnReadOnlyVolume(item.path)
+            ))
+        }
+        return apps.sorted { $0.name.lowercased() < $1.name.lowercased() }
+    }
+
     // MARK: — Pre-flight checks
+
     func runPreflightChecks(for app: AppBundle) async {
         var issues = [PreflightIssue]()
         let fm = FileManager.default
+
+        if app.isMacGuardItself {
+            issues.append(.init(
+                severity: .blocker, icon: "shield.slash",
+                title: "MacGuard cannot uninstall itself",
+                detail: "Quit MacGuard and drag it to the Trash from Finder if you want to remove it."))
+        }
 
         if app.isOnReadOnlyVolume {
             issues.append(.init(
@@ -300,33 +533,35 @@ class AppUninstaller: ObservableObject {
             }
         }
 
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).isEmpty {
+            issues.append(.init(
+                severity: .info, icon: "play.circle",
+                title: "\(app.name) is running",
+                detail: "MacGuard will ask it to quit first (and force-quit it if it does not)."))
+        }
+
         // APFS local snapshots
-        let snaps = await ProcessRunner.shared.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"]).stdout
+        let snaps = await ProcessRunner.shared.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"], timeout: 10).stdout
         if !snaps.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append(.init(
-                severity: .warning, icon: "clock.arrow.circlepath",
+                severity: .info, icon: "clock.arrow.circlepath",
                 title: "APFS snapshots will retain deleted files until expiry",
                 detail: "Force-purge: sudo tmutil deletelocalsnapshots /"))
         }
 
         // kexts
-        let terms = buildTerms(for: app)
-        if let items = try? fm.contentsOfDirectory(
-            at: URL(fileURLWithPath: "/Library/Extensions"),
-            includingPropertiesForKeys: nil) {
-            for item in items where item.pathExtension == "kext" {
-                let n = item.lastPathComponent.lowercased()
-                if terms.contains(where: { n.contains($0) }) {
-                    issues.append(.init(
-                        severity: .warning, icon: "memorychip",
-                        title: "Kernel Extension: \(item.lastPathComponent)",
-                        detail: "MacGuard will run kextunload before deletion. A reboot may be needed."))
-                }
+        let matcher = LeftoverMatcher(appName: app.name, bundleID: app.bundleID)
+        if let items = try? fm.contentsOfDirectory(atPath: "/Library/Extensions") {
+            for item in items where item.hasSuffix(".kext") && matcher.matches(item) {
+                issues.append(.init(
+                    severity: .warning, icon: "memorychip",
+                    title: "Kernel Extension: \(item)",
+                    detail: "It will be deleted, but the code stays loaded until you restart."))
             }
         }
 
         // Hard links on large files
-        let multiLinked = relatedFiles.filter { $0.hardLinkCount > 1 && $0.size > 1_048_576 }
+        let multiLinked = includedFiles.filter { $0.hardLinkCount > 1 && $0.size > 1_048_576 }
         if !multiLinked.isEmpty {
             let names = multiLinked.prefix(3).map { $0.label }.joined(separator: ", ")
             issues.append(.init(
@@ -335,414 +570,213 @@ class AppUninstaller: ObservableObject {
                 detail: "Deleting one path frees nothing until all links are gone: \(names)"))
         }
 
-        await MainActor.run { self.preflightIssues = issues }
+        preflightIssues = issues
     }
 
     // MARK: — Deep scan
+
     func findRelatedFiles(for app: AppBundle) {
         isFindingFiles       = true
         relatedFiles         = []
+        excluded             = []
         advisoryWarnings     = []
+        preflightIssues      = []
         vendorUninstallerURL = nil
+        foundPkgIDs          = []
         statusMessage        = "Running deep scan…"
-        sharedFileCache      = [:]
+        fileScanGeneration  += 1
+        let gen = fileScanGeneration
+        let installedIDs = Set(installedApps.map { $0.bundleID })
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self = self else { return }
-            let fm    = FileManager.default
-            let home  = fm.homeDirectoryForCurrentUser.path
-            let terms = self.buildTerms(for: app)
-            let scanBase = app.realPath   // use real path, not translocated path
+        Task { [weak self] in
+            // Runs off the main actor. The old implementation was a detached task that *called back into*
+            // main-actor methods for every candidate — so the recursive size walks all ran on the UI thread.
+            let result = await LeftoverScanner.scan(app: app, installedBundleIDs: installedIDs)
+            guard let self = self, gen == self.fileScanGeneration else { return }   // user picked another app meanwhile
 
-            // Vendor uninstaller check
-            let vendorInstaller = [
-                "Contents/Resources/uninstall.sh", "Contents/Resources/Uninstall.sh",
-                "Contents/Resources/uninstaller.sh",
-                "Contents/Resources/Uninstaller.app", "Contents/Resources/Uninstall.app",
-            ].map { scanBase.appendingPathComponent($0) }
-             .first { fm.fileExists(atPath: $0.path) }
-
-            var seen     = Set<String>()
-            var found    = [RelatedFile]()
-            var warnings = [String]()
-
-            // Cross reference can be awaited inside add
-            for q in ["kMDItemCFBundleIdentifier == '\(app.bundleID)'",
-                      "kMDItemBundleIdentifier == '\(app.bundleID)'"] {
-                let stdout = await ProcessRunner.shared.run("/usr/bin/mdfind", [q]).stdout
-                for p in stdout.lines {
-                    let u = URL(fileURLWithPath: p)
-                    await self.processCandidate(u, source: "Spotlight", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found)
-                }
-            }
-            
-            for basePath in ["\(home)/Library", "/Library"] {
-                let stdout = await ProcessRunner.shared.run("/usr/bin/mdfind", ["-onlyin", basePath, "-name", app.name]).stdout
-                for p in stdout.lines {
-                    let u = URL(fileURLWithPath: p)
-                    await self.processCandidate(u, source: "Spotlight", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found)
-                }
-            }
-
-            // Layer 2: pkgutil receipts
-            let pkgOut = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--pkgs=.*\(terms.sorted().first ?? app.name.lowercased()).*"]).stdout
-            let pkgIDs = pkgOut.lines
-            for pkgID in pkgIDs {
-                let pkgFiles = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--files", pkgID]).stdout.lines
-                for p in pkgFiles {
-                    let u = URL(fileURLWithPath: "/\(p)")
-                    if !self.sharedDirs.contains(u.path) {
-                        await self.processCandidate(u, source: "Package (\(pkgID))", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found)
-                    }
-                }
-            }
-
-            // Layer 3: directory scan
-            for loc in self.userLocations {
-                let dir = URL(fileURLWithPath: "\(home)/\(loc)")
-                if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                    for u in items { await self.processCandidate(u, source: "~/Library", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found) }
-                }
-            }
-            for loc in self.systemLocations {
-                let dir = URL(fileURLWithPath: loc)
-                if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                    for u in items { await self.processCandidate(u, source: "/Library", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found) }
-                }
-            }
-
-            // Layer 4: /private/var/folders
-            let varOut = await ProcessRunner.shared.run("/usr/bin/mdfind", ["-onlyin", "/private/var/folders", app.bundleID]).stdout
-            for p in varOut.lines {
-                let u = URL(fileURLWithPath: p)
-                await self.processCandidate(u, source: "Temp Cache", app: app, terms: terms, seen: &seen, warnings: &warnings, found: &found)
-            }
-
-            // Advisory checks
-            let netPlist = URL(fileURLWithPath: "/Library/Preferences/SystemConfiguration/preferences.plist")
-            if let prefs = NSDictionary(contentsOf: netPlist),
-               let svcs  = prefs["NetworkServices"] as? NSDictionary {
-                for (_, val) in svcs {
-                    if let svc  = val as? NSDictionary,
-                       let name = svc["UserDefinedName"] as? String,
-                       terms.contains(where: { name.lowercased().contains($0) }) {
-                        warnings.append("🌐 VPN profile '\(name)': System Settings → Network → remove manually, or:\nsudo networksetup -removenetworkservice '\(name)'")
-                    }
-                }
-            }
-
-            warnings.append("🔒 Privacy permissions (Camera/Mic/Full Disk Access) will be reset automatically via tccutil.")
-
-            // SMLoginItems
-            let btmDump = await ProcessRunner.shared.run("/usr/bin/sfltool", ["dumpbtm"], timeout: 5.0).stdout
-            let btmLower = btmDump.lowercased()
-            let btmMatch = terms.contains(where: { btmLower.contains($0) }) ||
-                           btmLower.contains(app.bundleID.lowercased())
-            if btmMatch {
-                warnings.append(
-                    "⚙️ Login Item registered for \(app.name) in BTM database.\n" +
-                    "MacGuard cannot unregister another app's SMAppService entries. " +
-                    "Manual fix: sudo sfltool resetbtm (clears ALL apps — use with care, requires restart).")
-            }
-
-            if let dock = NSDictionary(contentsOf: URL(fileURLWithPath: "\(home)/Library/Preferences/com.apple.dock.plist")),
-               let pApps = dock["persistent-apps"] as? [[String: Any]] {
-                let inDock = pApps.contains { item in
-                    if let td = item["tile-data"] as? [String: Any],
-                       let fd = td["file-data"]  as? [String: Any],
-                       let us = fd["_CFURLString"] as? String {
-                        return terms.contains(where: { us.lowercased().contains($0) })
-                    }
-                    return false
-                }
-                if inDock { warnings.append("🖥 Dock entry found — right-click the broken icon → Options → Remove from Dock after uninstall.") }
-            }
-
-            warnings.append("🔔 Notification Center ghost entry will clear on next login.")
-
-            let deletable  = found.filter { $0.canBeDeleted }
-            let sipFiles   = found.filter { $0.isSIPProtected }
-            let actualSave = deletable.reduce(app.appSize) { $0 + $1.spaceSaved }
-            let adminCnt   = deletable.filter { $0.requiresAdmin   }.count
-            let svcCnt     = deletable.filter { $0.isLaunchService }.count
-
-            var msg = "\(found.count) files · \(RelatedFile.formatSize(actualSave)) to free"
-            if sipFiles.count > 0 { msg += " · \(sipFiles.count) SIP-protected" }
-            if adminCnt > 0       { msg += " · \(adminCnt) need admin" }
-            if svcCnt > 0         { msg += " · \(svcCnt) services to unload" }
-
-            let finalMsg = msg 
-            let finalWarnings = warnings
-            let finalSorted = found.sorted {
-                if $0.isSIPProtected != $1.isSIPProtected { return !$0.isSIPProtected }
-                return $0.size > $1.size
-            }
-
-            await MainActor.run {
-                self.relatedFiles        = finalSorted
-                self.isFindingFiles      = false
-                self.statusMessage       = finalMsg
-                self.vendorUninstallerURL = vendorInstaller
-                self.advisoryWarnings    = finalWarnings
-            }
-            
+            self.relatedFiles         = result.files
+            self.excluded             = Set(result.files.filter { !$0.strength.selectedByDefault }.map { $0.id })
+            self.vendorUninstallerURL = result.vendorUninstaller
+            self.advisoryWarnings     = result.warnings
+            self.foundPkgIDs          = result.pkgIDs
+            self.isFindingFiles       = false
+            self.updateStatusMessage(for: app)
             await self.runPreflightChecks(for: app)
         }
     }
 
-    private func processCandidate(_ url: URL, source: String, app: AppBundle, terms: Set<String>, seen: inout Set<String>, warnings: inout [String], found: inout [RelatedFile]) async {
-        let path = url.path
-        let scanBase = app.realPath
-        let lastName = url.lastPathComponent.lowercased()
+    private func updateStatusMessage(for app: AppBundle) {
+        let deletable  = includedFiles
+        let sipFiles   = relatedFiles.filter { $0.isSIPProtected }
+        let actualSave = deletable.reduce(app.appSize) { $0 + $1.spaceSaved }
+        let adminCnt   = deletable.filter { $0.requiresAdmin }.count
+        let svcCnt     = deletable.filter { $0.isLaunchService }.count
 
-        let (exists, isLink, nlink) = self.lstatInfo(url)
-        guard exists,
-              !seen.contains(path),
-              !path.hasPrefix(scanBase.path),
-              !self.sharedDirs.contains(path),
-              terms.contains(where: { lastName.contains($0) }) else { return }
-
-        // Needs await
-        if await self.isSharedByOtherPackages(url, appBundleID: app.bundleID) {
-            warnings.append("⚠️ Shared lib skipped (other apps use it): \(url.lastPathComponent)")
-            return
-        }
-
-        let isCloud = self.isICloudEvicted(url)
-        if isCloud {
-            warnings.append("☁️ iCloud evicted placeholder: \(url.lastPathComponent) — delete from iCloud.com or re-download first")
-        }
-
-        seen.insert(path)
-        
-        let fileItemSize = self.sizeOf(url: url)
-        if fileItemSize > 1_073_741_824 {
-            warnings.append("ℹ️ \(url.lastPathComponent) is over 1 GB — size computation was truncated.")
-        }
-        
-        found.append(RelatedFile(
-            url:             url,
-            size:            fileItemSize,
-            source:          source,
-            deletability:    self.classify(url),
-            isSymlink:       isLink,
-            hardLinkCount:   nlink,
-            isICloudEvicted: isCloud
-        ))
+        var msg = "\(relatedFiles.count) files · \(RelatedFile.formatSize(actualSave)) to free"
+        if sipFiles.count > 0 { msg += " · \(sipFiles.count) SIP-protected" }
+        if adminCnt > 0       { msg += " · \(adminCnt) need admin" }
+        if svcCnt > 0         { msg += " · \(svcCnt) services to unload" }
+        let weak = relatedFiles.filter { !$0.strength.selectedByDefault }.count
+        if weak > 0           { msg += " · \(weak) weak match(es) unchecked" }
+        statusMessage = msg
     }
 
     // MARK: — Uninstall
+
     func uninstall(app: AppBundle, completion: @escaping (Bool, String) -> Void) {
-        let appPath = app.realPath
+        guard !isUninstalling, !isFindingFiles else { return }
+        guard !app.isMacGuardItself else {
+            completion(false, "❌ MacGuard cannot uninstall itself.")
+            return
+        }
+        isUninstalling = true
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let targets  = includedFiles
+        let skipped  = relatedFiles.filter { $0.isSIPProtected }.count
+        let pkgIDs   = foundPkgIDs
+
+        Task { [weak self] in
             guard let self = self else { return }
-            let fm = FileManager.default
+            let appPath = app.realPath
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let myUID = getuid()
 
-            let deletable     = await MainActor.run { self.relatedFiles.filter { $0.canBeDeleted } }
-            var normalPaths   = deletable.filter { !$0.requiresAdmin }.map { $0.url.path }
-            var adminPaths    = deletable.filter {  $0.requiresAdmin }.map { $0.url.path }
-            let launchSvcIDs  = deletable.filter { $0.isLaunchService }
-                .compactMap { f -> String? in
-                    let n = f.url.deletingPathExtension().lastPathComponent
-                    return n.isEmpty ? nil : n
-                }
+            // 1. Quit the app politely, then anything still running from inside its bundle.
+            await self.quitRunningApp(app)
+            await AppUninstaller.terminateProcesses(insideBundle: appPath.path)
 
-            appPath.path.hasPrefix("/Applications")
-                ? adminPaths.insert(appPath.path, at: 0)
-                : normalPaths.insert(appPath.path, at: 0)
-
-            if !self.lsregisterPath.isEmpty {
-                await ProcessRunner.shared.run(self.lsregisterPath, ["-u", appPath.path])
+            // 2. Unregister from Launch Services (user level) before the bundle disappears.
+            let lsregister = FileProbe.lsregisterPath
+            if !lsregister.isEmpty {
+                _ = await ProcessRunner.shared.run(lsregister, ["-u", appPath.path], timeout: 20)
             }
 
-            var failedNormal: [String] = []
-            for path in normalPaths {
-                let url = URL(fileURLWithPath: path)
-                let (exists, isLink, _) = self.lstatInfo(url)
-                guard exists else { continue }
-
-                await self.killHolders(path)
-                await ProcessRunner.shared.run("/usr/bin/chflags", ["-R", "nouchg", path])
-                await ProcessRunner.shared.run("/bin/chmod",       ["-RN",           path])
-                await ProcessRunner.shared.run("/usr/bin/xattr",   ["-cr",           path])
-                do {
-                    if isLink { try fm.removeItem(at: url) }
-                    else      { try fm.removeItem(atPath: path) }
-                } catch {
-                    failedNormal.append(url.lastPathComponent)
-                }
+            // 3. Unload the user's launch services BEFORE their plists are deleted so launchd cannot respawn them.
+            //    (The old code ran `id -u` inside the root script, got 0, and tried `user/0/…`.)
+            for file in targets where file.isLaunchService && file.canDeleteWithoutAdmin {
+                let label = AppUninstaller.serviceLabel(of: file.url)
+                _ = await ProcessRunner.shared.run("/bin/launchctl", ["bootout", "gui/\(myUID)/\(label)"], timeout: 8)
             }
 
-            var lines = [
-                "#!/bin/bash",
-                "FAIL=''",
-                "UID_NOW=$(id -u)",
-                "",
-                "# Phase 1: UTI deregistration",
-            ]
-            if !self.lsregisterPath.isEmpty {
-                lines.append("'\(self.lsregisterPath.esc)' -u '\(appPath.path.esc)' 2>/dev/null")
-            }
-            
-            // Replaced pgrep -i with exact match kill (-x) or exact bundle pattern
-            lines += [
-                "",
-                "# Phase 2: Kill all app processes",
-                "PIDS=$( { pgrep -x '\(app.name.esc)'; pgrep -f '\(app.bundleID.esc)'; } 2>/dev/null | sort -u)",
-                "[ -n \"$PIDS\" ] && kill -9 $PIDS 2>/dev/null && sleep 0.5",
-                "",
-                "# Phase 3: Unload LaunchAgents/Daemons BEFORE deleting their plists",
-            ]
-            for svcID in launchSvcIDs {
-                let e = svcID.esc
-                lines += [
-                    "launchctl bootout system/'\(e)' 2>/dev/null",
-                    "launchctl bootout user/$UID_NOW/'\(e)' 2>/dev/null",
-                    "launchctl unload -w '/Library/LaunchDaemons/\(e).plist' 2>/dev/null",
-                    "launchctl unload -w '/Library/LaunchAgents/\(e).plist' 2>/dev/null",
-                    "launchctl remove '\(e)' 2>/dev/null",
-                ]
+            // 4. Delete everything the user can delete directly — no password prompt for those.
+            var paths = targets.map { $0.url.path }
+            paths.insert(appPath.path, at: 0)
+            let safePaths = paths.filter { UninstallSafety.isSafeDeletionTarget($0, home: home) }
+            var failures = await AppUninstaller.deleteDirectly(safePaths)
+
+            // 5. Only what could not be deleted needs administrator rights — one prompt for the lot.
+            if !failures.isEmpty {
+                let daemonLabels = targets
+                    .filter { $0.isLaunchService && failures.contains($0.url.path) && $0.url.path.contains("/LaunchDaemons/") }
+                    .map { AppUninstaller.serviceLabel(of: $0.url) }
+                let script = UninstallScript.adminScript(paths: failures, daemonLabels: daemonLabels, pkgIDs: pkgIDs)
+                let res = await ProcessRunner.shared.runAdminScript(script)
+                if res.success {
+                    failures = UninstallScript.parseFailures(res.output)
+                }   // else: password cancelled / auth failed → everything in `failures` stays failed
             }
 
-            lines += [
-                "",
-                "# Phase 4: Batch-kill all file holders",
-                "KILL_PATHS=("
-            ]
-            for path in adminPaths { lines.append("  '\(path.esc)'") }
-            lines += [
-                ")",
-                "[ ${#KILL_PATHS[@]} -gt 0 ] && FHPIDS=$(lsof -t \"${KILL_PATHS[@]}\" 2>/dev/null | sort -u)",
-                "[ -n \"$FHPIDS\" ] && kill -9 $FHPIDS 2>/dev/null && sleep 0.5",
-                ""
-            ]
+            // 6. Reset the user's privacy permissions for the app.
+            _ = await ProcessRunner.shared.run("/usr/bin/tccutil", ["reset", "All", app.bundleID], timeout: 10)
 
-            for path in adminPaths {
-                let e      = path.esc
-                let isLink = self.lstatInfo(URL(fileURLWithPath: path)).isSymlink
-                let rmCmd  = isLink ? "rm -f" : "rm -rf"
-                let isKext = path.hasSuffix(".kext")
-                var block  = [
-                    "if [ -e '\(e)' ] || [ -L '\(e)' ]; then",
-                    "  chflags -R nouchg '\(e)' 2>/dev/null",
-                    "  chmod -RN '\(e)' 2>/dev/null",
-                    "  xattr -cr '\(e)' 2>/dev/null",
-                ]
-                if isKext {
-                    block += [
-                        "  kextunload '\(e)' 2>/dev/null",
-                        "  sleep 0.5",
-                    ]
-                }
-                block += [
-                    "  \(rmCmd) '\(e)' 2>/dev/null && echo \"OK\" || FAIL=\"$FAIL|'\(e)'\"",
-                    "fi",
-                    ""
-                ]
-                lines += block
+            let appGone = !FileManager.default.fileExists(atPath: appPath.path)
+            self.isUninstalling = false
+
+            if appGone {
+                self.installedApps.removeAll { $0.id == app.id }
+                self.relatedFiles  = []
+                self.excluded      = []
+                self.selectedApp   = nil
+                self.statusMessage = ""
             }
 
-            lines += [
-                "# Phase 5: System registrations cleanup",
-                "pkgutil --forget '\(app.bundleID.esc)' 2>/dev/null",
-                "tccutil reset All '\(app.bundleID.esc)' 2>/dev/null",
-            ]
-            if !self.lsregisterPath.isEmpty {
-                lines.append(
-                    "'\(self.lsregisterPath.esc)' -kill -r -domain local -domain system -domain user 2>/dev/null &")
-            }
-            lines += ["", "printf 'FAILURES:%s\\n' \"$FAIL\""]
-
-            var failedAdmin: [String] = []
-            if !adminPaths.isEmpty {
-                let res = await ProcessRunner.shared.runAdminScript(lines)
-                if !res.success {
-                    failedAdmin = adminPaths.map { URL(fileURLWithPath: $0).lastPathComponent }
-                } else if let failLine = res.output.components(separatedBy: "\n").first(where: { $0.hasPrefix("FAILURES:") }) {
-                    failedAdmin = failLine
-                        .replacingOccurrences(of: "FAILURES:", with: "")
-                        .components(separatedBy: "|")
-                        .filter { !$0.isEmpty }
-                        .map { URL(fileURLWithPath: $0).lastPathComponent }
-                }
-            }
-
-            let allFailed = failedNormal + failedAdmin
-            let appGone   = !fm.fileExists(atPath: appPath.path)
-            
-            // Using MainActor to safely interact with relatedFiles array
-            await MainActor.run {
-                let sipCount  = self.relatedFiles.filter { $0.isSIPProtected }.count
-                let warnCount = self.advisoryWarnings.count
-                if appGone {
-                    self.installedApps.removeAll { $0.id == app.id }
-                    self.relatedFiles  = []
-                    self.selectedApp   = nil
-                    self.statusMessage = ""
-                }
-                if allFailed.isEmpty && appGone {
-                    var notes: [String] = []
-                    if sipCount  > 0 { notes.append("🛡 \(sipCount) SIP-protected file(s) skipped — harmless.") }
-                    if warnCount > 0 { notes.append("ℹ️ Check the advisory panel for manual steps.") }
-                    completion(true,
-                        "✅ \(app.name) completely removed" +
-                        (notes.isEmpty ? "" : "\n\n" + notes.joined(separator: "\n")))
-                } else if !appGone {
-                    completion(false,
-                        "❌ \(app.name).app could not be deleted.\n\n" +
-                        "Force Kill '\(app.name)' in Activity Monitor then try again.")
-                } else {
-                    let names = Array(Set(allFailed)).prefix(6).joined(separator: "\n• ")
-                    completion(false,
-                        "⚠️ \(app.name) removed but \(allFailed.count) file(s) failed:\n\n• \(names)")
-                }
+            let names = failures.map { URL(fileURLWithPath: $0).lastPathComponent }
+            if failures.isEmpty && appGone {
+                var notes: [String] = []
+                if skipped > 0 { notes.append("🛡 \(skipped) SIP-protected file(s) skipped — harmless.") }
+                if !self.advisoryWarnings.isEmpty { notes.append("ℹ️ Check the advisory panel for manual steps.") }
+                completion(true, "✅ \(app.name) completely removed" + (notes.isEmpty ? "" : "\n\n" + notes.joined(separator: "\n")))
+            } else if !appGone {
+                completion(false,
+                    "❌ \(app.name).app could not be deleted.\n\n" +
+                    "It may still be running, or the administrator prompt was cancelled. Quit it (or Force Kill it in Activity Monitor) and try again.")
+            } else {
+                let list = Array(Set(names)).sorted().prefix(6).joined(separator: "\n• ")
+                completion(false, "⚠️ \(app.name) removed but \(names.count) file(s) could not be deleted:\n\n• \(list)")
             }
         }
     }
 
-    // MARK: — Helpers
+    // MARK: — Uninstall helpers
+
+    nonisolated private static func serviceLabel(of plist: URL) -> String {
+        if let dict = NSDictionary(contentsOf: plist), let label = dict["Label"] as? String, !label.isEmpty {
+            return label
+        }
+        return LeftoverPaths.serviceLabel(forPlistPath: plist.path)
+    }
+
+    private func quitRunningApp(_ app: AppBundle) async {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID)
+        guard !running.isEmpty else { return }
+        for instance in running { instance.terminate() }
+        for _ in 0..<15 {                                   // up to ~3 s of grace
+            if running.allSatisfy({ $0.isTerminated }) { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        for instance in running where !instance.isTerminated { instance.forceTerminate() }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    /// Terminates *the user's own* processes whose executable lives inside the app bundle (helpers,
+    /// updaters, login items). Far narrower than the old `lsof | kill -9` and `pgrep -f <bundle id>`,
+    /// which could kill any process that merely had the folder open or mentioned the id on its command line.
+    nonisolated private static func terminateProcesses(insideBundle bundlePath: String) async {
+        let prefix = bundlePath.hasSuffix("/") ? bundlePath : bundlePath + "/"
+        let ps = await ProcessRunner.shared.run("/bin/ps", PSParser.arguments, timeout: 10).stdout
+        let mine = PSParser.parse(ps).filter {
+            $0.uid == getuid() && $0.command.hasPrefix(prefix) && KillGuard.canSignal(pid: $0.pid, ownPID: getpid())
+        }
+        guard !mine.isEmpty else { return }
+        for p in mine { _ = Darwin.kill(p.pid, SIGTERM) }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        for p in mine where Darwin.kill(p.pid, 0) == 0 { _ = Darwin.kill(p.pid, SIGKILL) }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+    }
+
+    /// Tries a plain delete; on failure strips immutable flags / ACLs / xattrs and tries once more.
+    /// Returns the paths that are still present.
+    nonisolated private static func deleteDirectly(_ paths: [String]) async -> [String] {
+        let fm = FileManager.default
+        var failed: [String] = []
+        for path in paths {
+            guard FileProbe.lstatInfo(path).exists else { continue }
+            do {
+                try fm.removeItem(atPath: path)
+            } catch {
+                _ = await ProcessRunner.shared.run("/usr/bin/chflags", ["-R", "nouchg", path], timeout: 20)
+                _ = await ProcessRunner.shared.run("/bin/chmod",       ["-RN",           path], timeout: 20)
+                _ = await ProcessRunner.shared.run("/usr/bin/xattr",   ["-cr",           path], timeout: 20)
+                do { try fm.removeItem(atPath: path) } catch { failed.append(path) }
+            }
+        }
+        return failed
+    }
+
+    // MARK: — Helpers used by the view
+
     func totalSizeToFree(for app: AppBundle) -> String {
-        RelatedFile.formatSize(
-            relatedFiles.filter { $0.canBeDeleted }.reduce(app.appSize) { $0 + $1.spaceSaved })
+        RelatedFile.formatSize(includedFiles.reduce(app.appSize) { $0 + $1.spaceSaved })
     }
-    func adminFileCount()  -> Int { relatedFiles.filter { $0.requiresAdmin   }.count }
-    func sipFileCount()    -> Int { relatedFiles.filter { $0.isSIPProtected  }.count }
-    func launchSvcCount()  -> Int { relatedFiles.filter { $0.isLaunchService }.count }
-    func hardLinkedCount() -> Int { relatedFiles.filter { $0.hardLinkCount > 1 }.count }
+    func adminFileCount()  -> Int { includedFiles.filter { $0.requiresAdmin   }.count }
+    func sipFileCount()    -> Int { relatedFiles.filter { $0.isSIPProtected   }.count }
+    func launchSvcCount()  -> Int { includedFiles.filter { $0.isLaunchService }.count }
+    func hardLinkedCount() -> Int { includedFiles.filter { $0.hardLinkCount > 1 }.count }
     func iCloudCount()     -> Int { relatedFiles.filter { $0.isICloudEvicted }.count }
-
-    private func killHolders(_ path: String) async {
-        let pids = await ProcessRunner.shared.run("/usr/bin/lsof", ["-t", path]).stdout.lines.compactMap { Int32($0) }
-        pids.forEach { Darwin.kill($0, SIGKILL) }
-        if !pids.isEmpty { try? await Task.sleep(nanoseconds: 300_000_000) }
-    }
-
-    // sizeOf WITHOUT .skipsHiddenFiles — .DS_Store and ._* files are real disk usage
-    nonisolated private func sizeOf(url: URL) -> Int64 {
-        let (_, isLink, _) = lstatInfo(url)
-        if isLink {
-            return (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size]
-                as? Int64 ?? 0
-        }
-        var total: Int64 = 0
-        guard let enumerator = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: [.fileSizeKey]  // no options = include hidden
-        ) else {
-            return (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size]
-                as? Int64 ?? 0
-        }
-        let limit: Int64 = 1_073_741_824 // 1GB bailout constraint for UI scanning speed
-        for case let f as URL in enumerator {
-            total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-            if total > limit { return total }
-        }
-        return total
-    }
 }
 
 private extension String {
-    var lines: [String] {
+    var nonEmptyLines: [String] {
         components(separatedBy: "\n")
             .map    { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
