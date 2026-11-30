@@ -35,6 +35,22 @@ actor LoginItemsCaches {
         return built
     }
 
+    private var classicItems: [LoginItem]? = []
+    private var classicTimestamp: Date = Date.distantPast
+
+    /// "Open at Login" apps are fetched through System Events (a second or so, and permission-gated), so
+    /// background refreshes reuse a ≤15 s old answer. Anything the user asks for explicitly bypasses it.
+    /// `nil` = the list could not be read (System Events unavailable / not allowed).
+    func getClassicLoginItems(useCache: Bool, fetch: @Sendable () async -> [LoginItem]?) async -> [LoginItem]? {
+        if useCache, Date().timeIntervalSince(classicTimestamp) < 15 { return classicItems }
+        let fresh = await fetch()
+        classicItems = fresh
+        classicTimestamp = Date()
+        return fresh
+    }
+
+    func invalidateClassicLoginItems() { classicTimestamp = .distantPast }
+
     /// Fetches the base app URL mapping pool. Handled merging explicitly after sweeps.
     func getAppCache() -> [String: URL] {
         return appCache // Caches grow monolithically; logic determines updates dynamically

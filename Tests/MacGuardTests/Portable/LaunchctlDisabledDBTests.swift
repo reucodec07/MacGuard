@@ -25,4 +25,18 @@ final class LaunchctlDisabledDBTests: XCTestCase {
         XCTAssertTrue(LaunchctlDisabledDB.disabledLabels(from: "\"\" => disabled").isEmpty)
         XCTAssertTrue(LaunchctlDisabledDB.disabledLabels(from: "\" => disabled").isEmpty)
     }
+
+    func testOverridesDistinguishUnreadableFromEmptyAndExplicitlyEnabled() {
+        let readableButEmpty = LaunchctlDisabledDB.parse("disabled services = {\n}\n")
+        XCTAssertTrue(readableButEmpty.readable, "an empty but well-formed database is readable — nothing is overridden")
+        XCTAssertTrue(readableButEmpty.disabled.isEmpty)
+
+        XCTAssertFalse(LaunchctlDisabledDB.isReadable(""), "no output: we know nothing")
+        XCTAssertFalse(LaunchctlDisabledDB.isReadable("Could not print disabled services: Operation not permitted"))
+
+        let o = LaunchctlDisabledDB.parse("disabled services = {\n\t\"a.b\" => disabled\n\t\"c.d\" => enabled\n\t\"e.f\" => false\n}")
+        XCTAssertTrue(o.readable)
+        XCTAssertEqual(o.disabled, ["a.b"])
+        XCTAssertEqual(o.enabled, ["c.d", "e.f"], "an explicit 'enabled' override also beats a plist's Disabled key")
+    }
 }

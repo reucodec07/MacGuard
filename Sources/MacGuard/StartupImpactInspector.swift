@@ -28,7 +28,7 @@ struct StartupImpactInspector: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(scored.item.displayName)
                             .font(.system(size: 18, weight: .bold))
-                        Text(scored.item.identifier)
+                        Text(scored.item.displayIdentifier)
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                             .lineLimit(1)

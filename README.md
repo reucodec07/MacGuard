@@ -88,14 +88,20 @@ Full visibility and control over everything that runs at login.
 
 - Parses `sfltool dumpbtm` (real `Type: app (0x2)` / `legacy agent (0x10004)` layout; may need Full Disk Access)
 - Always also scans `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`
+- Lists the apps under System Settings ▸ Login Items ▸ **Open at Login** (read through System Events, which asks
+  once for Automation permission — a banner explains it if you decline). Switching one off removes it from that
+  list; the app itself is untouched
 - Shows type (LaunchDaemon / LaunchAgent / Login Item / Background Item) and the owning app
 - Enable/disable via `launchctl enable/disable` + `bootstrap/bootout`; results are reported honestly, and the
-  on/off state comes from launchd's own override database (`launchctl print-disabled`), so it is right immediately
+  on/off state comes from launchd's own override database (`launchctl print-disabled`, plus a plist's own
+  `Disabled` key), so it is right immediately — not guessed from "is it loaded right now?"
 - Confirmation dialogs for disable / remove / bulk-disable; bulk actions act on the **selected** rows
-- LaunchDaemons (root) are handled through one administrator prompt per batch
+- LaunchDaemons (root) are handled through one administrator prompt per batch; so is deleting a plist from
+  `/Library/LaunchAgents` (unloading it needs no password, deleting it does)
 - Items registered by an app through `SMAppService` can't be toggled by other apps — MacGuard sends you to
   System Settings ▸ Login Items instead of pretending
-- FDA banner with "Relaunch Now" button (menu bar apps don't quit on window close)
+- A banner explains when macOS's Background Task Management list could not be read (it may need Full Disk Access
+  or administrator rights); everything in the launchd folders is still listed
 - Loads only once per session — guarded against SwiftUI's `onAppear` firing on every tab switch
 
 ### ⚡ Startup Impact Scorer
@@ -259,7 +265,7 @@ views only load when nothing has been loaded yet:
 ```
 
 ### sfltool + Full Disk Access
-`sfltool dumpbtm` works silently with FDA, returns empty without it. The FDA banner has a "Relaunch Now" button that calls `NSWorkspace.openApplication` + `NSApp.terminate` — the only reliable way to get FDA to activate for a menu bar app that never fully quits.
+`sfltool dumpbtm` may return nothing without Full Disk Access (or root). MacGuard does not depend on it: the launchd folders are always scanned and the "Open at Login" apps come from System Events. Granting Full Disk Access only takes effect after MacGuard is quit and reopened.
 
 ### DiskAnalyzer Cancellation
 Uses `private var scanGeneration: Int` incremented on each new scan. Every async operation checks `scanGeneration == gen` before publishing. `DispatchWorkItem` cancellation was abandoned — inverted guard logic caused scans to exit immediately.
@@ -296,6 +302,8 @@ Keychain item after you rebuild. Sign with a stable identity (`SIGN_IDENTITY="De
 ### Permissions you may be asked for
 - **Full Disk Access** (System Settings ▸ Privacy & Security) — complete Login Items (BTM) data, and scanning
   folders such as `~/Library/Mail`. Everything still works without it, with less detail.
+- **Automation (System Events)** — to list and remove your "Open at Login" apps. Declining only hides those.
+- **App Management** — macOS 13+ may require it before MacGuard can delete another app.
 - **Administrator password** — only when something truly needs root (LaunchDaemons, files in `/Library`).
 - **Notifications** — only if you enable CPU/RAM alerts.
 

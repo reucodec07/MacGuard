@@ -84,6 +84,9 @@ struct LoginItemsView: View {
                     if manager.needsFDA && !manager.isLoading {
                         fdaBanner.padding(12)
                     }
+                    if manager.classicUnavailable && !manager.isLoading {
+                        automationBanner.padding(.horizontal, 12).padding(.bottom, 12)
+                    }
                     
                     mainList
                     
@@ -136,17 +139,22 @@ struct LoginItemsView: View {
         }
         // Remove confirmation — likewise never presented before.
         .confirmationDialog(
-            "Remove this startup item?",
+            pendingRemove?.isClassicLoginItem == true ? "Remove from Login Items?" : "Remove this startup item?",
             isPresented: Binding(get: { pendingRemove != nil }, set: { if !$0 { pendingRemove = nil } }),
             titleVisibility: .visible,
             presenting: pendingRemove
         ) { item in
-            Button("Delete \(item.plistFileName)", role: .destructive) {
+            Button(item.isClassicLoginItem ? "Remove \(item.displayName) from Login Items" : "Delete \(item.plistFileName)",
+                   role: .destructive) {
                 manager.remove(item) { ok, msg in showFeedback(msg, success: ok) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("This unloads \(item.displayName) and permanently deletes its launchd plist. \(item.type.requiresAdmin ? "Administrator password required." : "")")
+            if item.isClassicLoginItem {
+                Text("\(item.displayName) will no longer open when you log in. The app itself is not deleted, and you can add it back in System Settings ▸ General ▸ Login Items.")
+            } else {
+                Text("This unloads \(item.displayName) and permanently deletes its launchd plist. \(item.type.requiresAdmin || !(item.plistURL.map { FileManager.default.isDeletableFile(atPath: $0.path) } ?? true) ? "Administrator password required." : "")")
+            }
         }
         .confirmationDialog(
             "Disable \(multiSelection.count) selected items?",
@@ -163,7 +171,9 @@ struct LoginItemsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Root-level daemons in the selection are handled with a single password prompt.")
+            Text("Root-level daemons in the selection are handled with a single password prompt."
+                 + (selectedItems.contains { $0.isClassicLoginItem }
+                    ? " Apps that open at login are taken off that list (the apps stay installed)." : ""))
         }
     }
 
@@ -257,9 +267,11 @@ struct LoginItemsView: View {
                     selectedItem = item
                     isInspectorPresented = true
                 } onToggle: {
-                    // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
-                    // "are you sure?" dialog and go straight to the explanation / System Settings.
-                    if item.isEnabled && item.plistURL != nil { pendingToggle = item }
+                    // "Open at Login" apps have no off switch: turning one off removes it from the list — confirm that.
+                    // Other items registered by their own app (no plist) cannot be switched by MacGuard — skip
+                    // the "are you sure?" dialog and go straight to the explanation / System Settings.
+                    if item.isClassicLoginItem { pendingRemove = item }
+                    else if item.isEnabled && item.plistURL != nil { pendingToggle = item }
                     else {
                         manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
                     }
@@ -297,10 +309,22 @@ struct LoginItemsView: View {
         .overlay(Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1), alignment: .top)
     }
 
+    private var automationBanner: some View {
+        BannerView(
+            title: "Apps that open at login aren't shown",
+            subtitle: "MacGuard reads that list through System Events. If macOS asked, choose Allow — or enable MacGuard under Privacy & Security ▸ Automation, then refresh.",
+            style: .info,
+            actionLabel: "Open Settings",
+            action: {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!)
+            }
+        )
+    }
+
     private var fdaBanner: some View {
         BannerView(
             title: "Limited login-item details",
-            subtitle: "macOS shares the full Background Task Management list only with Full Disk Access. MacGuard still lists everything in the launchd folders.",
+            subtitle: "MacGuard could not read macOS's Background Task Management list (it may need Full Disk Access or administrator rights). Everything in the launchd folders and your “Open at Login” apps is still listed.",
             style: .warning,
             actionLabel: "Open Settings",
             action: {
@@ -316,12 +340,16 @@ struct LoginItemsView: View {
                 withAnimation { isInspectorPresented = true }
             }
             Divider()
-            Button("Reveal in Finder") { manager.revealInFinder(item) }
+            if item.plistURL != nil {
+                Button("Reveal in Finder") { manager.revealInFinder(item) }
+            }
             if item.associatedApp != nil {
                 Button("Reveal App in Finder") { manager.revealAppInFinder(item) }
             }
             Divider()
-            Button("Remove...") { pendingRemove = item }
+            // Items an app registered itself (no plist, not an "Open at Login" entry) cannot be removed from here.
+            Button(item.isClassicLoginItem ? "Remove from Login Items…" : "Remove…") { pendingRemove = item }
+                .disabled(item.plistURL == nil && !item.isClassicLoginItem)
         }
     }
 }
@@ -392,7 +420,7 @@ struct LoginItemRow: View {
                         Image(systemName: "lock.fill").font(.system(size: 9)).foregroundColor(.secondary)
                     }
                 }
-                Text(item.identifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                Text(item.displayIdentifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
             
             Spacer()
@@ -411,7 +439,8 @@ struct LoginItemRow: View {
             Toggle("", isOn: Binding(get: { item.isEnabled }, set: { _ in onToggle() }))
                 .toggleStyle(.switch).controlSize(.small)
                 .labelsHidden()
-                .help(item.isEnabled ? "Turn off at startup" : "Turn on at startup")
+                .help(item.isClassicLoginItem ? "Remove from Login Items"
+                      : (item.isEnabled ? "Turn off at startup" : "Turn on at startup"))
                 .accessibilityLabel("\(item.displayName) starts automatically")
         }
         .padding(.vertical, 4)
@@ -428,7 +457,7 @@ struct LoginItemInspector: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("Details").font(.caption.bold())
-                InfoRow(label: "Identifier", value: item.identifier)
+                InfoRow(label: "Identifier", value: item.displayIdentifier)
                 InfoRow(label: "Type", value: item.type.displayName)
                 InfoRow(label: "Scope", value: item.startupScope)
             }

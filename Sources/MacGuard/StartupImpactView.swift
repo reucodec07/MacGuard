@@ -31,6 +31,9 @@ struct StartupImpactView: View {
     @State private var selectedItem: ScoredLoginItem?
     @State private var showInspector = false
     @State private var toast: Toast?
+    /// Switching an item off from the inspector used to happen with one click and no question (the Login
+    /// Items tab always asked).
+    @State private var pendingDisable: LoginItem?
     @FocusState private var searchFocused: Bool
     @State private var cancellables = Set<AnyCancellable>()
 
@@ -91,10 +94,9 @@ struct StartupImpactView: View {
                         // Always show the latest score / live CPU for the selected item, not a snapshot.
                         let scored = scorer.scoredItems.first { $0.id == picked.id } ?? picked
                         StartupImpactInspector(scored: scored) {
-                            manager.toggle(scored.item) { ok, msg in
-                                toast = ok ? .success(msg.isEmpty ? "Updated startup status" : msg) : .error(msg)   // say what actually happened
-                                if ok { showInspector = false }
-                            }
+                            let item = scored.item
+                            if item.isEnabled && (item.plistURL != nil || item.isClassicLoginItem) { pendingDisable = item }
+                            else { performToggle(item) }
                         }
                     } else {
                         Color.clear
@@ -112,6 +114,31 @@ struct StartupImpactView: View {
         .sectionShortcuts(searchFocus: $searchFocused) {
             scorer.resetCache()
             manager.refresh()
+        }
+        .confirmationDialog(
+            pendingDisable?.isClassicLoginItem == true ? "Remove from Login Items?" : "Disable at startup?",
+            isPresented: Binding(get: { pendingDisable != nil }, set: { if !$0 { pendingDisable = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDisable
+        ) { item in
+            Button(item.isClassicLoginItem ? "Remove \(item.displayName) from Login Items" : "Disable \(item.displayName)",
+                   role: .destructive) { performToggle(item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            if item.isClassicLoginItem {
+                Text("\(item.displayName) will no longer open when you log in. The app itself is not deleted.")
+            } else {
+                Text(item.type.requiresAdmin
+                     ? "\(item.displayName) runs as root. You will be asked for your administrator password."
+                     : "\(item.displayName) will no longer start automatically. You can turn it back on at any time.")
+            }
+        }
+    }
+
+    private func performToggle(_ item: LoginItem) {
+        manager.toggle(item) { ok, msg in
+            toast = ok ? .success(msg.isEmpty ? "Updated startup status" : msg) : .error(msg)   // say what actually happened
+            if ok { showInspector = false }
         }
     }
 
@@ -247,7 +274,7 @@ struct StartupImpactView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scored.item.displayName)
                                 .font(.system(size: 14, weight: .bold))
-                            Text(scored.item.identifier)
+                            Text(scored.item.displayIdentifier)
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
