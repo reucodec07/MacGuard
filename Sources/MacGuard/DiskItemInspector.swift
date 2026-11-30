@@ -26,6 +26,7 @@ struct DiskItemInspector: View {
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
                             .lineLimit(3)
+                            .textSelection(.enabled)
                     }
                 }
                 
@@ -47,6 +48,16 @@ struct DiskItemInspector: View {
                         NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: "")
                     }) {
                         Label("Reveal in Finder", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button(action: {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(item.url.path, forType: .string)
+                    }) {
+                        Label("Copy Path", systemImage: "doc.on.doc")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)

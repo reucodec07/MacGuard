@@ -11,6 +11,7 @@ struct DiskAnalyzerView: View {
     @State private var selectedItem:       DiskItem?
     @State private var showInspector       = false
     @State private var shimmer             = false
+    @FocusState private var searchFocused: Bool
 
     private let chartLimit = 12
 
@@ -30,11 +31,19 @@ struct DiskAnalyzerView: View {
                         }
                         
                         if showContent {
-                            HStack(alignment: .top, spacing: 20) {
-                                chartPanel
-                                    .frame(maxWidth: .infinity)
-                                listPanel
-                                    .frame(width: 380)
+                            // Side by side when there is room; stacked when the inspector squeezes the
+                            // width (the 380 pt list used to leave the chart ~40 pt with the pane open).
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top, spacing: 20) {
+                                    chartPanel
+                                        .frame(maxWidth: .infinity)
+                                    listPanel
+                                        .frame(width: 380)
+                                }
+                                VStack(alignment: .leading, spacing: 20) {
+                                    chartPanel
+                                    listPanel
+                                }
                             }
                         } else if analyzer.isScanning {
                             scanningState
@@ -74,6 +83,9 @@ struct DiskAnalyzerView: View {
             CleanupView(engine: cleanupEngine) {
                 showCleanup = false
             }
+        }
+        .sectionShortcuts(searchFocus: $searchFocused) {
+            if !analyzer.isScanning { analyzer.rescan() }
         }
         // Sizes shown here are stale once Smart Cleanup removed things — refresh them.
         .onChange(of: showCleanup) { isOpen in
@@ -134,7 +146,8 @@ struct DiskAnalyzerView: View {
                 Image(systemName: "folder.badge.plus")
             }
             .buttonStyle(.bordered)
-            .help("Choose Folder")
+            .help("Choose a folder to scan…")
+            .accessibilityLabel("Choose folder")
 
             locationMenu
         }
@@ -157,6 +170,8 @@ struct DiskAnalyzerView: View {
         }
         .menuStyle(.borderlessButton)
         .frame(width: 20)
+        .help("Quick scan: Home, Downloads, Documents…")
+        .accessibilityLabel("Quick scan locations")
     }
 
     private var breadcrumbOrTitle: some View {
@@ -313,8 +328,52 @@ struct DiskAnalyzerView: View {
             .buttonStyle(.borderedProminent)
             .tint(.teal)
             .controlSize(.large)
+
+            // The quick scans used to hide behind an unlabelled "…" button in the toolbar.
+            VStack(spacing: 8) {
+                Text("or scan a common location")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    ForEach(quickScanTargets, id: \.0) { name, url in
+                        Button(name) { analyzer.scan(url) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, minHeight: 400)
+    }
+
+    private var quickScanTargets: [(String, URL)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            ("Home", home),
+            ("Downloads", home.appendingPathComponent("Downloads")),
+            ("Documents", home.appendingPathComponent("Documents")),
+            ("Desktop", home.appendingPathComponent("Desktop")),
+            ("~/Library", home.appendingPathComponent("Library")),
+            ("/Applications", URL(fileURLWithPath: "/Applications")),
+        ]
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for item: DiskItem) -> some View {
+        if item.isDir && !item.isPackage && !item.isPending {
+            Button("Drill Down") { analyzer.drillDown(into: item) }
+        }
+        Button("Show Details") {
+            selectedItem = item
+            showInspector = true
+        }
+        Button("Reveal in Finder") {
+            NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: "")
+        }
+        Button("Copy Path") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(item.url.path, forType: .string)
+        }
     }
 
     // MARK: - Panels
@@ -343,6 +402,7 @@ struct DiskAnalyzerView: View {
                         showInspector = true
                     }
                     .onHover { hoveredID = $0 ? item.id : nil }
+                    .contextMenu { itemContextMenu(for: item) }
                 }
                 
                 if analyzer.items.count > chartLimit {
@@ -370,6 +430,7 @@ struct DiskAnalyzerView: View {
                 TextField("Filter...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 120)
+                    .focused($searchFocused)
             }
             
             VStack(spacing: 0) {
@@ -381,10 +442,16 @@ struct DiskAnalyzerView: View {
                 ForEach(displayed.prefix(50)) { item in
                     DiskItemRow(item: item, total: analyzer.totalSize)
                         .contentShape(Rectangle())
+                        // The double-click must be declared first, or the single-click swallows it.
+                        .onTapGesture(count: 2) {
+                            if item.isDir && !item.isPackage && !item.isPending { analyzer.drillDown(into: item) }
+                        }
                         .onTapGesture {
                             selectedItem = item
                             showInspector = true
                         }
+                        .contextMenu { itemContextMenu(for: item) }
+                        .help(item.isDir && !item.isPackage ? "Double-click to open this folder" : item.url.path)
                     
                     if item.id != displayed.prefix(50).last?.id {
                         Divider().padding(.leading, 56)

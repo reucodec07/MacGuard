@@ -30,6 +30,13 @@ struct ToastView: View {
         self.onDismiss = onDismiss
     }
     
+    private func dismiss() {
+        withAnimation {
+            isPresented = false
+            onDismiss?()
+        }
+    }
+
     var body: some View {
         if isPresented {
             VStack {
@@ -52,17 +59,21 @@ struct ToastView: View {
                 )
                 .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: 5)
                 .padding(.bottom, 40)
-                .onAppear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                        withAnimation {
-                            isPresented = false
-                            onDismiss?()
-                        }
-                    }
-                }
+                .onTapGesture { dismiss() }                       // click to dismiss
+                .help("Click to dismiss")
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isStaticText)
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(100)
+            // One timer per *message*: a fixed 3 s onAppear timer let an older toast's timer dismiss a newer
+            // one early, and gave error text (which people actually need to read) no more time than "Done".
+            .task(id: message) {
+                let seconds: Double = style == .error ? 7 : 3.5
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                dismiss()
+            }
         }
     }
 }

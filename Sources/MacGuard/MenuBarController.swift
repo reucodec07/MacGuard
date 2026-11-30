@@ -23,6 +23,7 @@ class MenuBarController: NSObject, NSPopoverDelegate {
         } else {
             button.title = "MG"
         }
+        button.toolTip = "MacGuard — click for live stats, right-click for the menu"
         button.target = self
         button.action = #selector(statusItemClicked(_:))
         // Receive right-clicks too so we can offer Open / Settings / Quit.

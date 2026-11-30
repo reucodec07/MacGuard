@@ -6,6 +6,12 @@ struct InspectorPane<Content: View>: View {
     let content: () -> Content
     
     var body: some View {
+        paneBody
+            .animation(.easeInOut(duration: 0.22), value: isPresented)
+    }
+
+    @ViewBuilder
+    private var paneBody: some View {
         if isPresented {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -15,13 +21,18 @@ struct InspectorPane<Content: View>: View {
                         .kerning(0.5)
                     Spacer()
                     Button {
-                        withAnimation { isPresented = false }
+                        isPresented = false
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.secondary)
+                            .frame(width: 26, height: 26)          // a 10 pt glyph was the whole click target
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)               // Esc closes the pane
+                    .help("Close (Esc)")
+                    .accessibilityLabel("Close details")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -35,6 +46,8 @@ struct InspectorPane<Content: View>: View {
             }
             .frame(width: 280)
             .background(.regularMaterial)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
             .overlay(
                 Rectangle()
                     .fill(Color.primary.opacity(0.1))
@@ -44,6 +57,9 @@ struct InspectorPane<Content: View>: View {
             .transition(.move(edge: .trailing))
         }
     }
+
+    // NOTE: callers flip `isPresented` directly; the animation lives with the state change here so every
+    // screen's pane slides in/out (only some callers used to wrap the change in withAnimation).
 }
 
 #Preview {

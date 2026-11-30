@@ -2,6 +2,7 @@ import SwiftUI
 
 struct StartupImpactInspector: View {
     let scored: ScoredLoginItem
+    /// Toggles the item (the caller's closure flips its current state, so this both disables and re-enables).
     let onDisable: () -> Void
     
     var body: some View {
@@ -115,7 +116,7 @@ struct StartupImpactInspector: View {
                 } else {
                     HStack {
                         Spacer()
-                        Label("Already disabled", systemImage: "checkmark.circle.fill")
+                        Label("Disabled at startup", systemImage: "checkmark.circle.fill")
                             .font(.headline)
                             .foregroundColor(.green)
                         Spacer()
@@ -123,6 +124,15 @@ struct StartupImpactInspector: View {
                     .padding()
                     .background(Color.green.opacity(0.1))
                     .cornerRadius(12)
+
+                    // There was no way back from here — the only way to undo a disable was to know to
+                    // switch to the Login Items tab.
+                    Button(action: onDisable) {
+                        Label("Enable at Startup", systemImage: "arrow.uturn.backward.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
             }
             .padding(24)

@@ -127,6 +127,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openSettingsFromMenu() { showSettingsWindow() }
     @objc private func openMainFromMenu() { showMainWindow() }
 
+    // Find / Refresh / jump-to-tab. These notification names existed but nothing ever posted them,
+    // so ⌘F and ⌘R did nothing anywhere in the app.
+    @objc private func findInCurrentSection() {
+        showMainWindow()
+        NotificationCenter.default.post(name: .focusSearchField, object: nil)
+    }
+    @objc private func refreshCurrentSectionFromMenu() {
+        NotificationCenter.default.post(name: .refreshCurrentSection, object: nil)
+    }
+    @objc private func selectSectionFromMenu(_ sender: NSMenuItem) {
+        showMainWindow()
+        NotificationCenter.default.post(name: .selectSection, object: sender.tag)
+    }
+
     private func buildMainMenu() {
         let mainMenu = NSMenu()
 
@@ -164,6 +178,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
+        // View menu: Find, Refresh and the section switcher
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View")
+        viewItem.submenu = viewMenu
+        let find = viewMenu.addItem(withTitle: "Find", action: #selector(findInCurrentSection), keyEquivalent: "f")
+        find.target = self
+        let refresh = viewMenu.addItem(withTitle: "Refresh", action: #selector(refreshCurrentSectionFromMenu), keyEquivalent: "r")
+        refresh.target = self
+        viewMenu.addItem(.separator())
+        for (index, section) in AppSection.allCases.enumerated() {
+            let item = viewMenu.addItem(withTitle: section.label, action: #selector(selectSectionFromMenu(_:)),
+                                        keyEquivalent: "\(index + 1)")
+            item.tag = index
+            item.target = self
+        }
+
         // Window menu
         let windowItem = NSMenuItem()
         mainMenu.addItem(windowItem)
@@ -185,6 +216,7 @@ extension Notification.Name {
     static let openSettingsWindow = Notification.Name("openSettingsWindow")
     static let refreshCurrentSection = Notification.Name("refreshCurrentSection")
     static let focusSearchField = Notification.Name("focusSearchField")
+    static let selectSection = Notification.Name("selectSection")     // object: Int index into AppSection.allCases
 }
 
 let app = NSApplication.shared

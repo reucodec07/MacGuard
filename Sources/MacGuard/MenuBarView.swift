@@ -52,6 +52,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .help("Open Main Window")
+            .accessibilityLabel("Open main window")
             
             Button {
                 NotificationCenter.default.post(name: .openSettingsWindow, object: nil, userInfo: nil)
@@ -61,6 +62,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .help("Settings")
+            .accessibilityLabel("Open settings")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -105,6 +107,7 @@ struct MenuBarView: View {
                         .foregroundColor(.secondary)
                 }
                 .menuStyle(.borderlessButton)
+                .help("Sort the list")
             }
             
             VStack(spacing: 8) {

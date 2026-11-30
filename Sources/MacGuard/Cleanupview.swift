@@ -389,6 +389,14 @@ private struct SuggestionRowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1)
+                    // Where it lives — the one thing you need to see before ticking a box. It was missing.
+                    Text(CleanupAIMerge.collapse((item.url.path as NSString).deletingLastPathComponent,
+                                                 home: NSHomeDirectory()))
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.head)
                     Text(item.reason)
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
@@ -411,6 +419,7 @@ private struct SuggestionRowView: View {
                         Text("\(item.confidence)%")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(confidenceColor)
+                            .help("How sure MacGuard is that this is safe to remove — \(item.confidenceLabel). Last used: \(item.lastAccessedLabel).")
                     }
                 }
             }
@@ -418,6 +427,20 @@ private struct SuggestionRowView: View {
             .background(isHovered ? Color.primary.opacity(0.03) : Color.clear)
         }
         .buttonStyle(.plain)
+        .help("\(item.url.path)\n\(item.reason)")
+        .contextMenu {
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: "")
+            }
+            Button("Copy Path") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.url.path, forType: .string)
+            }
+            Divider()
+            Button(isStaged ? "Remove from Selection" : "Add to Selection") { onToggle() }
+        }
+        .accessibilityLabel("\(item.name), \(item.sizeLabel), \(item.safety.label)")
+        .accessibilityValue(isStaged ? "Selected for removal" : "Not selected")
     }
     
     private var safetyColor: Color {
@@ -461,8 +484,11 @@ private struct StagedRow: View {
                     .foregroundColor(.secondary.opacity(0.3))
             }
             .buttonStyle(.plain)
+            .help("Remove from selection")
+            .accessibilityLabel("Remove \(item.name) from selection")
         }
         .padding(.vertical, 8)
+        .help(item.url.path)
     }
 }
 
@@ -508,6 +534,7 @@ private struct PermanentDeleteConfirmSheet: View {
     @Binding var confirmText: String
     let onConfirm: () -> Void
     let onCancel: () -> Void
+    @FocusState private var fieldFocused: Bool
     
     var body: some View {
         VStack(spacing: 24) {
@@ -530,12 +557,15 @@ private struct PermanentDeleteConfirmSheet: View {
                 TextField("", text: $confirmText)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
+                    .focused($fieldFocused)
+                    .onSubmit { if confirmText == "DELETE" { onConfirm() } }
             }
             
             HStack(spacing: 12) {
                 Button("Cancel", action: onCancel)
                     .buttonStyle(.bordered)
                     .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)           // Esc
                 
                 Button("Delete Forever", action: onConfirm)
                     .buttonStyle(.borderedProminent)
@@ -546,5 +576,6 @@ private struct PermanentDeleteConfirmSheet: View {
         }
         .padding(40)
         .frame(width: 400)
+        .onAppear { fieldFocused = true }       // you can start typing immediately
     }
 }

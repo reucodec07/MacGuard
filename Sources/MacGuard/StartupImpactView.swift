@@ -31,6 +31,7 @@ struct StartupImpactView: View {
     @State private var selectedItem: ScoredLoginItem?
     @State private var showInspector = false
     @State private var toast: Toast?
+    @FocusState private var searchFocused: Bool
     @State private var cancellables = Set<AnyCancellable>()
 
     var filtered: [ScoredLoginItem] {
@@ -109,6 +110,10 @@ struct StartupImpactView: View {
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear { startMonitoring() }
         .onDisappear { stopMonitoring() }
+        .sectionShortcuts(searchFocus: $searchFocused) {
+            scorer.resetCache()
+            manager.refresh()
+        }
     }
 
     // MARK: - Components
@@ -133,6 +138,7 @@ struct StartupImpactView: View {
             TextField("Search Startup Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 200)
+                .focused($searchFocused)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
@@ -194,9 +200,9 @@ struct StartupImpactView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 400)
+            .frame(maxWidth: 340)
             
-            Spacer()
+            Spacer(minLength: 8)
             
             if scorer.liveCount > 0 {
                 HStack(spacing: 6) {
@@ -302,12 +308,21 @@ struct StartupImpactView: View {
         .frame(maxWidth: .infinity, minHeight: 400)
     }
 
+    private var emptyStateText: String {
+        if !searchText.isEmpty { return "No startup items match “\(searchText)”" }
+        switch filter {
+        case .all:       return "No startup items found"
+        case .attention: return "No heavy startup items found"
+        case .live:      return "None of your startup items are running right now"
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 20) {
-            Image(systemName: "checkmark.seal.fill")
+            Image(systemName: searchText.isEmpty ? "checkmark.seal.fill" : "magnifyingglass")
                 .font(.system(size: 64))
                 .foregroundStyle(.secondary.opacity(0.2))
-            Text("No heavy startup items found")
+            Text(emptyStateText)
                 .font(.headline)
                 .foregroundColor(.secondary)
         }

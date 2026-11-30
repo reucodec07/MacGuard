@@ -65,9 +65,17 @@ struct SparklineView: View {
                             .frame(width: 5, height: 5)
                             .shadow(color: .black.opacity(0.2), radius: 1)
                             .overlay(Circle().stroke(color, lineWidth: 1.5))
-                            .position(x: w, y: h - (CGFloat(last) * (h - 4) + 2))
+                            .position(x: max(0, w - 3), y: h - (CGFloat(last) * (h - 4) + 2))
                     }
                 }
+            } else if h < 32 {
+                // Compact graph (the 40×12 ones in every process row): a spinner plus "Collecting…" text
+                // doesn't fit and made the first seconds of every list look broken. A faint baseline does.
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(height: 1)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 2)
             } else {
                 // Not enough data yet — show premium placeholder
                 RoundedRectangle(cornerRadius: 6)

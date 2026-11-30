@@ -4,6 +4,7 @@ struct ProcessInspector: View {
     let process: AppProcess
     let cpuHistory: [Double]
     let ramHistory: [Double]
+    @State private var confirmForceKill = false
 
     // InspectorPane already provides the scroll view and padding.
     var body: some View {
@@ -89,7 +90,7 @@ struct ProcessInspector: View {
                 .help("Ask the process to quit (SIGTERM)")
 
                 Button(action: {
-                    ProcessMonitor.shared.forceKillProcess(process)
+                    confirmForceKill = true          // SIGKILL cannot be undone and the process cannot save — ask first
                 }) {
                     Label("Force Kill", systemImage: "bolt.fill")
                         .frame(maxWidth: .infinity)
@@ -100,6 +101,15 @@ struct ProcessInspector: View {
                 .disabled(!process.isOwnedByCurrentUser)
                 .help("Kill immediately without letting it save (SIGKILL)")
             }
+        }
+        .confirmationDialog("Force kill \(process.name)?", isPresented: $confirmForceKill,
+                            titleVisibility: .visible) {
+            Button("Force Kill", role: .destructive) {
+                ProcessMonitor.shared.forceKillProcess(process)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(process.name) (PID \(process.pid)) is stopped immediately and cannot save its work. Try Quit first if you are unsure.")
         }
     }
 }

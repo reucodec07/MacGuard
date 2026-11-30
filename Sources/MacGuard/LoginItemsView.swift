@@ -48,6 +48,7 @@ struct LoginItemsView: View {
     @State private var pendingToggle: LoginItem?
     @State private var pendingRemove: LoginItem?
     @State private var pendingBulkDisable = false
+    @FocusState private var searchFocused: Bool
 
     /// The rows currently ticked in the list, resolved against live data.
     private var selectedItems: [LoginItem] {
@@ -110,6 +111,7 @@ struct LoginItemsView: View {
         .onAppear {
             if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
         }
+        .sectionShortcuts(searchFocus: $searchFocused) { manager.refresh() }
         // Disable confirmation — previously `pendingToggle` was set but nothing ever presented it,
         // so switching an item off silently did nothing.
         .confirmationDialog(
@@ -196,18 +198,12 @@ struct LoginItemsView: View {
 
     private var toolbar: some View {
         HStack {
-            Picker("", selection: $filter) {
-                ForEach(LoginItemFilter.allCases, id: \.self) { f in
-                    Text(f.rawValue).tag(f)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 200)
-            
+            // (The segmented filter that used to sit here duplicated the sidebar and, with the inspector
+            // open, did not fit.)
             TextField("Search Login Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
+                .frame(minWidth: 120, idealWidth: 220, maxWidth: 280)
+                .focused($searchFocused)
             
             Spacer()
             
@@ -216,30 +212,54 @@ struct LoginItemsView: View {
             }
             .buttonStyle(.bordered)
             .disabled(manager.isLoading)
+            .help("Refresh (⌘R)")
+            .accessibilityLabel("Refresh login items")
         }
         .padding(12)
         .background(.regularMaterial)
     }
 
+    @ViewBuilder
     private var mainList: some View {
-        List(filtered, selection: $multiSelection) { item in
-            LoginItemRow(item: item) {
-                selectedItem = item
-                isInspectorPresented = true
-            } onToggle: {
-                // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
-                // "are you sure?" dialog and go straight to the explanation / System Settings.
-                if item.isEnabled && item.plistURL != nil { pendingToggle = item }
-                else {
-                    manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
+        if !manager.hasLoadedOnce {
+            // First load: the list used to sit there blank, with only a tiny spinner in the sidebar corner.
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Reading startup items…")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if filtered.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: searchText.isEmpty ? "checkmark.circle" : "magnifyingglass")
+                    .font(.system(size: 40))
+                    .foregroundColor(.secondary.opacity(0.4))
+                Text(searchText.isEmpty ? "Nothing in this category" : "No items match “\(searchText)”")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(filtered, selection: $multiSelection) { item in
+                LoginItemRow(item: item) {
+                    selectedItem = item
+                    isInspectorPresented = true
+                } onToggle: {
+                    // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
+                    // "are you sure?" dialog and go straight to the explanation / System Settings.
+                    if item.isEnabled && item.plistURL != nil { pendingToggle = item }
+                    else {
+                        manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
+                    }
                 }
+                .contextMenu {
+                    contextMenu(for: item)
+                }
+                .tag(item)
             }
-            .contextMenu {
-                contextMenu(for: item)
-            }
-            .tag(item)
+            .listStyle(.inset)
         }
-        .listStyle(.inset)
     }
 
     private var batchActionsBar: some View {
@@ -329,6 +349,8 @@ struct SidebarRow: View {
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: action)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
@@ -354,7 +376,7 @@ struct LoginItemRow: View {
             
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text(item.displayName).fontWeight(.medium)
+                    Text(item.displayName).fontWeight(.medium).lineLimit(1)
                     if item.type.requiresAdmin {
                         Image(systemName: "lock.fill").font(.system(size: 9)).foregroundColor(.secondary)
                     }
@@ -370,10 +392,15 @@ struct LoginItemRow: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Show details")
+                .accessibilityLabel("Show details for \(item.displayName)")
             }
             
             Toggle("", isOn: Binding(get: { item.isEnabled }, set: { _ in onToggle() }))
                 .toggleStyle(.switch).controlSize(.small)
+                .labelsHidden()
+                .help(item.isEnabled ? "Turn off at startup" : "Turn on at startup")
+                .accessibilityLabel("\(item.displayName) starts automatically")
         }
         .padding(.vertical, 4)
         .onHover { hovered = $0 }
@@ -412,7 +439,25 @@ struct LoginItemInspector: View {
                         .padding(8)
                         .background(Color.primary.opacity(0.05))
                         .cornerRadius(6)
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([plist])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
+            }
+
+            if let app = item.associatedApp {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([app])
+                } label: {
+                    Label("Reveal \(app.deletingPathExtension().lastPathComponent) in Finder", systemImage: "app")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
             
             Spacer()

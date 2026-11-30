@@ -339,21 +339,22 @@ scripts/portable_check.sh       # Foundation-only logic: parsers, safety gates, 
 ### Project Structure Notes for Contributors
 
 **Adding a new Uninstaller scan layer:**
-`AppUninstaller.findRelatedFiles()` runs four layers (Spotlight, pkgutil, directory scan, var/folders). Add a Layer 5 by appending to the `found` array before the final sort. Use the existing `add(_:source:)` closure pattern.
+`LeftoverScanner.scan(app:installedBundleIDs:)` (in `AppUninstaller.swift`) runs three layers: the usual Library folders (plus the per-user temp/cache dirs), a Spotlight name search, and installer receipts. Add another by producing candidate paths and passing each through `consider(_:source:strength:…)` — it applies the strict `LeftoverMatcher`, the deletion safety gate (`UninstallSafety`) and de-duplication for you. New matching rules belong in `Logic/LeftoverMatching.swift` with a test in `Tests/MacGuardTests/Portable/`.
 
 **Adding a new Startup Impact heuristic:**
 `StartupScorer.heuristicScore()` is a simple additive scoring function. Add new plist key checks in the `guard let plistURL` block. Score contributions should sum to ≤ 100 across all signals.
 
 **Adding a new Cleanup category:**
-1. Add case to `CleanupCategory` enum in `CleanupEngine.swift`
-2. Add detection rule in `classify()` using `makeItem(category:safety:reason:)`
-3. Add color in `CleanupView.colorFor()` and `DiskAnalyzerView`
+1. Add the case to `CleanupCategory` in `Logic/CleanupModel.swift`
+2. Add the detection rule in `CleanupRules.classify()` (`Logic/CleanupRules.swift`) and a confidence entry in `CleanupRules.confidence()`
+3. Add a colour in `CleanupView.colorFor()`
+4. Add tests in `Tests/MacGuardTests/Portable/CleanupSafetyTests.swift`
 
-**Adding a new AI filter criterion:**
-The precision filter in `CleanupEngine.analyse()` has four numbered criteria. Add a fifth `if` block returning `true` for items that need AI review. Keep it conservative — false positives cost tokens, false negatives just mean the rule engine handles it.
+**Changing what the AI may do:**
+`CleanupAIMerge.merge()` (`Logic/CleanupAIMerge.swift`) is the single place where AI feedback is applied. It is deliberately advisory-only — it can drop a suggestion or make it more cautious, never raise safety or confidence — and `AIMergeInvariantTests` enforces that over randomized hostile responses. Keep those invariants when changing it.
 
-**Replacing NSAppleScript with SMAppService:**
-See comments marked `// PRIVILEGE ESCALATION NOTE:` in `AppUninstaller.swift`. The XPC protocol is designed and ready in concept — three files needed: `MacGuardHelperProtocol.swift`, `MacGuardHelper/main.swift`, `MacGuard/PrivilegedHelper.swift`.
+**Replacing the `osascript` admin escalation with a privileged helper:**
+All root work goes through `ProcessRunner.runAdminScript(_:)`, and the scripts are built in `Logic/UninstallScript.swift` and `Logic/LaunchctlScripts.swift` (pure, tested). A helper (SMAppService + XPC) would replace `runAdminScript`'s transport only; the script builders and the safety gate stay as they are.
 
 ### Pull Request Guidelines
 
