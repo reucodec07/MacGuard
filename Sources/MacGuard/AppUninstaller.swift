@@ -165,33 +165,6 @@ private final class ScanState {
 
 enum LeftoverScanner {
 
-    private static let userLocations = [
-        "Library/Application Support", "Library/Caches",
-        "Library/Preferences",         "Library/Logs",
-        "Library/Containers",          "Library/Group Containers",
-        "Library/Cookies",             "Library/Saved Application State",
-        "Library/WebKit",              "Library/HTTPStorages",
-        "Library/Application Scripts", "Library/LaunchAgents",
-        "Library/Preferences/ByHost",  "Library/PreferencePanes",
-        "Library/QuickLook",           "Library/Internet Plug-Ins",
-        "Library/Screen Savers",       "Library/Services",
-        "Library/Logs/DiagnosticReports",
-        "Library/Mail/Bundles",
-        "Library/Automator",
-        "Library/Fonts",
-        "Library/PDF Services",
-    ]
-
-    private static let systemLocations = [
-        "/Library/Application Support",  "/Library/Caches",
-        "/Library/Preferences",          "/Library/Logs",
-        "/Library/LaunchAgents",         "/Library/LaunchDaemons",
-        "/Library/PrivilegedHelperTools", "/Library/Extensions",
-        "/Library/PreferencePanes",      "/Library/Fonts",
-        "/Library/Logs/DiagnosticReports",
-        "/Library/Security/SecurityAgentPlugins",
-    ]
-
     // Only do pkgutil --file-info cross-reference for these paths (expensive)
     private static let sharedLibPaths = ["/Library/Frameworks", "/Library/ColorSync", "/Library/Fonts"]
 
@@ -213,34 +186,21 @@ enum LeftoverScanner {
          .first { fm.fileExists(atPath: $0.path) }
 
         // Layer 1: directory scan of the usual Library locations (one level, strict name matching)
-        var locations = userLocations.map { "\(home)/\($0)" } + systemLocations
+        var locations = LeftoverLayout.userLocations.map { "\(home)/\($0)" } + LeftoverLayout.systemLocations
         // Per-user temp/cache dirs (…/var/folders/xx/yyyy/{C,T}) — found via getconf, not a blind mdfind.
         for key in ["DARWIN_USER_CACHE_DIR", "DARWIN_USER_TEMP_DIR"] {
             let out = await ProcessRunner.shared.run("/usr/bin/getconf", [key], timeout: 5).stdout
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if out.hasPrefix("/") { locations.append(out) }
         }
-        for loc in locations {
+        let candidates = LeftoverLayout.directoryCandidates(
+            matcher: matcher, locations: locations, home: home,
+            listDirectory: { try? fm.contentsOfDirectory(atPath: $0) },
+            isRealDirectory: { FileProbe.isRealDirectory($0) })
+        for candidate in candidates {
             if Task.isCancelled { return result }
-            let source = loc.hasPrefix(home) ? "~/Library" : (loc.hasPrefix("/private/var/folders") || loc.hasPrefix("/var/folders") ? "Temp Cache" : "/Library")
-            guard let items = try? fm.contentsOfDirectory(atPath: loc) else { continue }
-            for name in items {
-                if let strength = matcher.strength(of: name) {
-                    await consider(URL(fileURLWithPath: loc).appendingPathComponent(name), source: source,
-                                   strength: strength, app: app, home: home, state: state)
-                } else if matcher.isVendorFolder(name) {
-                    // "Application Support/Google/Chrome": look one level into the vendor's shared folder.
-                    // Only the matching sub-folder is ever offered (unticked), never the vendor folder itself.
-                    let vendorURL = URL(fileURLWithPath: loc).appendingPathComponent(name)
-                    guard FileProbe.isRealDirectory(vendorURL.path),
-                          let children = try? fm.contentsOfDirectory(atPath: vendorURL.path) else { continue }
-                    for child in children {
-                        guard let strength = matcher.strengthInVendorFolder(child) else { continue }
-                        await consider(vendorURL.appendingPathComponent(child), source: "\(source) › \(name)",
-                                       strength: strength, app: app, home: home, state: state)
-                    }
-                }
-            }
+            await consider(URL(fileURLWithPath: candidate.path), source: candidate.source,
+                           strength: candidate.strength, app: app, home: home, state: state)
         }
 
         // Layer 2: Spotlight name search (finds things in unusual sub-folders), same strict matcher
