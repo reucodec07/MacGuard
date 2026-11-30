@@ -151,6 +151,11 @@ final class UninstallerIntegrationTests: XCTestCase {
         let result = await LeftoverScanner.scan(app: app, installedBundleIDs: [])
         let paths = result.files.map { $0.url.path }
         XCTAssertTrue(paths.contains(leftover.path), "bundle-id leftover must be found: \(paths)")
+        if let found = result.files.first(where: { $0.url.path == leftover.path }) {
+            XCTAssertEqual(found.hardLinkCount, 1, "a directory's st_nlink is not a hard-link count")
+            XCTAssertEqual(found.spaceSaved, found.size, "its size must count towards the space freed")
+            XCTAssertTrue(found.isDirectory)
+        }
         XCTAssertFalse(paths.contains(lookalike.path), "an id merely sharing a prefix must not be claimed")
 
         let found = try XCTUnwrap(result.files.first { $0.url.path == leftover.path })

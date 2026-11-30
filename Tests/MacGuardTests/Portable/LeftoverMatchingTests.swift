@@ -128,6 +128,61 @@ final class LeftoverMatchingTests: XCTestCase {
         }
     }
 
+    // MARK: other names + vendor folders
+
+    func testAlternateNamesAreFoundButNeverPreselected() {
+        // VS Code keeps its data in "Code" (CFBundleName), not "Visual Studio Code".
+        let m = LeftoverMatcher(appName: "Visual Studio Code", bundleID: "com.microsoft.VSCode",
+                                alternateNames: ["Code", "Electron", "Visual Studio Code"])
+        XCTAssertEqual(m.strength(of: "Code"), .namePrefix)
+        XCTAssertEqual(m.strength(of: "Code Helper"), .namePrefix)
+        XCTAssertFalse(MatchStrength.namePrefix.selectedByDefault, "alternate-name hits must start unticked")
+        XCTAssertNil(m.strength(of: "Electron"), "an Electron app's executable name says nothing about its data")
+        XCTAssertNil(m.strength(of: "Codec"), "must respect word boundaries")
+        XCTAssertEqual(m.strength(of: "Visual Studio Code"), .exactName, "the real name still wins")
+    }
+
+    func testGenericAndTinyAlternateNamesAreIgnored() {
+        let m = LeftoverMatcher(appName: "Frobnicator", bundleID: "com.example.frob",
+                                alternateNames: ["Helper", "app", "Java", "Python", "ab", "Data", "Launcher", "", "  "])
+        for generic in ["Helper", "app", "Java", "Python", "ab", "Data", "Launcher"] {
+            XCTAssertNil(m.strength(of: generic), "\(generic) is too generic to attribute to one app")
+        }
+    }
+
+    func testVendorFolderChildren() {
+        let chrome = LeftoverMatcher(appName: "Google Chrome", bundleID: "com.google.Chrome")
+        XCTAssertTrue(chrome.isVendorFolder("Google"))
+        XCTAssertTrue(chrome.isVendorFolder("google"))
+        XCTAssertFalse(chrome.isVendorFolder("Microsoft"))
+        XCTAssertFalse(chrome.isVendorFolder("Googled"))
+        XCTAssertNil(chrome.strength(of: "Google"), "the shared vendor folder itself is never a candidate")
+        XCTAssertEqual(chrome.strengthInVendorFolder("Chrome"), .namePrefix)
+        XCTAssertNil(chrome.strengthInVendorFolder("Drive"), "another Google product")
+        XCTAssertNil(chrome.strengthInVendorFolder("Chromecast Helper"), "no word boundary after the id segment")
+
+        let jb = LeftoverMatcher(appName: "IntelliJ IDEA", bundleID: "com.jetbrains.intellij")
+        XCTAssertTrue(jb.isVendorFolder("JetBrains"))
+        XCTAssertEqual(jb.strengthInVendorFolder("IntelliJIdea2023.3"), .namePrefix)
+        XCTAssertNil(jb.strengthInVendorFolder("PyCharm2023.3"))
+    }
+
+    func testVendorFolderLogicNeverAppliesToAppleOrOpaqueIds() {
+        let safari = LeftoverMatcher(appName: "Safari", bundleID: "com.apple.Safari")
+        XCTAssertFalse(safari.isVendorFolder("Apple"))
+        let short = LeftoverMatcher(appName: "Thing", bundleID: "thing")
+        XCTAssertFalse(short.isVendorFolder("thing"))
+        XCTAssertNil(short.strengthInVendorFolder("somethingelse"))
+        let generic = LeftoverMatcher(appName: "Thing", bundleID: "com.example.helper")
+        XCTAssertNil(generic.strengthInVendorFolder("helper"), "a generic last segment is not evidence")
+    }
+
+    func testVendorChildrenStillPassTheDeletionGate() {
+        let home = "/Users/me"
+        XCTAssertTrue(UninstallSafety.isSafeDeletionTarget("\(home)/Library/Application Support/Google/Chrome", home: home))
+        XCTAssertFalse(UninstallSafety.isSafeDeletionTarget("\(home)/Library/Application Support", home: home))
+    }
+
     // MARK: path classification
 
     func testSIPAndHomeClassification() {

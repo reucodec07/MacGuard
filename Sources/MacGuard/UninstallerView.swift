@@ -44,8 +44,10 @@ struct UninstallerView: View {
                 TextField("Search Apps...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
                     .focused($searchFocused)
-                if !uninstaller.statusMessage.isEmpty && !uninstaller.isScanning {
-                    Text(uninstaller.statusMessage)
+                if !uninstaller.listStatus.isEmpty && !uninstaller.isScanning {
+                    Text(searchText.isEmpty
+                         ? uninstaller.listStatus
+                         : "\(filteredApps.count) of \(uninstaller.installedApps.count) apps")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 List(filteredApps, id: \.id, selection: $selectedID) { app in
@@ -57,7 +59,8 @@ struct UninstallerView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(app.name).fontWeight(.medium).lineLimit(1)
                             Text(app.bundleID).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                            Text(app.appSize > 0 ? RelatedFile.formatSize(app.appSize) : "Calculating size…")
+                            Text(app.appSize > 0 ? RelatedFile.formatSize(app.appSize)
+                                 : (uninstaller.isSizingApps ? "Calculating size…" : "Size unknown"))
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }
@@ -88,6 +91,16 @@ struct UninstallerView: View {
 
             // ── Right: Detail ────────────────────────────────
             VStack(alignment: .leading, spacing: 0) {
+                if uninstaller.lacksFullDiskAccess {
+                    // Without it macOS hides other apps' containers/data from the scan and refuses some deletions.
+                    BannerView(
+                        title: "Full Disk Access is off",
+                        subtitle: "MacGuard may miss data inside other apps' containers, and macOS can refuse to delete some of it. Allow MacGuard in Privacy & Security ▸ Full Disk Access, then reopen it.",
+                        style: .warning,
+                        actionLabel: "Open Settings",
+                        action: { AppUninstaller.openPrivacySettings(.fullDiskAccess) })
+                        .padding([.horizontal, .top])
+                }
                 if let app = uninstaller.selectedApp { detailView(for: app) }
                 else { emptyState }
             }
@@ -95,12 +108,24 @@ struct UninstallerView: View {
         }
         .onAppear {
             selectedID = uninstaller.selectedApp?.id
+            uninstaller.refreshPrivacyStatus()
             if uninstaller.installedApps.isEmpty { uninstaller.scanApps() }
+        }
+        // The selection can be cleared by the model (app uninstalled / vanished after a rescan): keep the list in step.
+        .onChange(of: uninstaller.selectedApp?.id) { id in
+            if selectedID != id { selectedID = id }
+        }
+        // Back from System Settings after granting access: re-check, so the banner goes away.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            uninstaller.refreshPrivacyStatus()
         }
         .sectionShortcuts(searchFocus: $searchFocused) { uninstaller.scanApps() }
         .alert(resultSuccess ? "Uninstall Complete" : "Uninstall Issue",
                isPresented: $showResult) {
             Button("OK", role: .cancel) {}
+            if !resultSuccess && uninstaller.privacyHelpSuggested {
+                Button("Open App Management Settings") { AppUninstaller.openPrivacySettings(.appManagement) }
+            }
             if !resultSuccess { Button("Rescan") { uninstaller.scanApps() } }
         } message: { Text(resultMessage) }
     }
@@ -145,8 +170,9 @@ struct UninstallerView: View {
                     }
                     Spacer()
                     Button("Run Official Uninstaller") {
-                        NSWorkspace.shared.open(vendorURL)
+                        AppUninstaller.runVendorUninstaller(vendorURL)
                     }
+                    .help(vendorURL.pathExtension.lowercased() == "sh" ? "Opens the script in Terminal" : "Opens the uninstaller")
                     .buttonStyle(.borderedProminent).tint(.green).controlSize(.small)
                 }
                 .padding(10)

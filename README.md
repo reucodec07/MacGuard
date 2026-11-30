@@ -44,13 +44,19 @@ Deep app removal that handles every macOS edge case.
   `Name-…` / `Name …` prefixes (weak — shown, but **unticked by default**). Short generic words never match,
   Apple's own `com.apple.*` files are never claimed for a third-party app, and sibling apps are respected
   (uninstalling Chrome will not take Chrome Canary's data).
+- Data kept under a *different* name is found too, but only as a weak (unticked) match: the app's
+  `CFBundleName` / executable name (VS Code's data lives in `Code`), a sub-folder of the vendor's shared
+  folder (`Application Support/Google/Chrome`; the vendor folder itself is never offered), and anything
+  Spotlight turns up in an unusual place. Generic names (`Electron`, `Helper`, `Java` …) are ignored.
 - Every row has a checkbox; only ticked rows are deleted. Every path also passes a central safety gate
   (no `/`, `/Library`, `~`, `~/Library`, `/Applications`, SIP paths, `..` tricks …) before anything is removed.
 
 **How it deletes safely:**
-- Quit the app gracefully (then force-quit it and any of *its own* helper processes if needed)
+- Ask the app to quit and wait (it is **never** force-quit — it may be asking to save your work); its own leftover
+  helper processes are then stopped (SIGTERM, then SIGKILL)
 - `lsregister -u` (user-level Launch Services deregistration) before the bundle is deleted
-- Your LaunchAgents are `launchctl bootout`-ed as **you** before their plists go (prevents launchd re-spawn)
+- Every LaunchAgent (also those in `/Library/LaunchAgents`) is `launchctl bootout`-ed as **you** before its plist
+  goes (prevents launchd re-spawn)
 - Everything you are allowed to delete is deleted directly — **no password prompt**
 - Only what that could not remove is passed to **one** administrator script (daemons are stopped first,
   `chflags nouchg` / `chmod -RN` / `xattr -cr`, then `rm`); the script reports exactly which paths failed
@@ -65,13 +71,14 @@ Deep app removal that handles every macOS edge case.
 | Immutable flag (`uchg`) | `chflags -R nouchg` |
 | Quarantine xattr | `xattr -cr` |
 | ACL entries | `chmod -RN` |
-| App still running | `pgrep` kill by bundle ID and app name |
+| App still running | asked to quit and waited for; if it is still open (e.g. "save changes?") nothing is deleted |
+| macOS refuses the delete (App Management / Full Disk Access) | detected after the fact; the error says so and offers a button to the right Settings pane. A banner shows when Full Disk Access is off |
 | SIP-protected paths | Detected, shown with 🛡 badge, excluded |
 | Vendor uninstaller exists | Banner with "Run Official Uninstaller" |
 | Gatekeeper App Translocation | Resolved via `realpath()` syscall |
 | Read-only volume (DMG) | Detected via `statfs(MNT_RDONLY)` |
 | iCloud evicted files | Detected via `ubiquitousItemDownloadingStatusKey` |
-| Hard-linked files | `nlink` check — `spaceSaved = 0` for multi-linked files |
+| Hard-linked files | `nlink` check — `spaceSaved = 0` for multi-linked *files* (folders are exempt: their link count is not a hard-link count) |
 | Shared libraries | `pkgutil --file-info` cross-reference (cached) |
 | TCC privacy permissions | `tccutil reset All <bundleID>` |
 | Symlinks | `lstat` detection → `rm -f` (not `-rf`) |
