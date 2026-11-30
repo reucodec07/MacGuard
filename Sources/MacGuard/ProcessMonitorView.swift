@@ -18,12 +18,15 @@ struct ProcessMonitorView: View {
     private var displayed: [AppProcess] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
         guard !q.isEmpty else { return Array(monitor.processes.prefix(rowLimit)) }
-        let hits = monitor.allProcesses.filter {
+        return Array(searchHits(q).prefix(50))
+    }
+
+    private func searchHits(_ q: String) -> [AppProcess] {
+        monitor.allProcesses.filter {
             $0.name.lowercased().contains(q) ||
             "\($0.pid)".contains(q) ||
             $0.user.lowercased().contains(q)
         }
-        return Array(hits.prefix(50))
     }
 
     var body: some View {
@@ -62,10 +65,13 @@ struct ProcessMonitorView: View {
         }
         .onChange(of: settings.sortMode) { _ in monitor.refresh() }
         .sectionShortcuts(searchFocus: $searchFocused) { monitor.refresh() }
-        .onReceive(monitor.$actionMessage.compactMap { $0 }) { message in
-            let failed = message.hasPrefix("Couldn") || message.contains("won't")
-            toast = failed ? .error(message) : .success(message)
-            monitor.actionMessage = nil
+        .onReceive(monitor.$actionNotice.compactMap { $0 }) { notice in
+            switch notice.kind {
+            case .success: toast = .success(notice.text)
+            case .info:    toast = .info(notice.text)
+            case .error:   toast = .error(notice.text)
+            }
+            monitor.actionNotice = nil
         }
     }
 
@@ -223,6 +229,7 @@ struct ProcessMonitorView: View {
                             cpuHistory: monitor.cpuTrend(for: process),
                             ramHistory: monitor.ramTrend(for: process),
                             isHovered: hoveredPID == process.pid,
+                            isSelected: showInspector && selectedPID == process.pid,
                             onSelect: {
                                 selectedPID = process.pid
                                 withAnimation { showInspector = true }
@@ -263,6 +270,16 @@ struct ProcessMonitorView: View {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(Color.primary.opacity(0.1), lineWidth: 1)
                 )
+
+                if !searchText.isEmpty {
+                    let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+                    let total = searchHits(q).count
+                    if total > rows.count {
+                        Text("Showing the first \(rows.count) of \(total) matches — type more to narrow it down.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
         }
     }
@@ -318,6 +335,7 @@ private struct ProcessMonitorRow: View {
     let cpuHistory: [Double]
     let ramHistory: [Double]
     let isHovered: Bool
+    let isSelected: Bool        // the row whose details are open in the inspector
     let onSelect: () -> Void
     
     var body: some View {
@@ -384,9 +402,11 @@ private struct ProcessMonitorRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
+            .background(isSelected ? Color.accentColor.opacity(0.12)
+                                   : (isHovered ? Color.primary.opacity(0.04) : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

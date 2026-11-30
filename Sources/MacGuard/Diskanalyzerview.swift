@@ -663,44 +663,6 @@ struct ChartBar: View {
 
 // MARK: — Pending Summary Bar (replaces individual pending bars in chart)
 
-struct PendingSummaryBar: View {
-    let count:   Int
-    let shimmer: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "hourglass")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .frame(width: 14)
-
-            Text("\(count) folder\(count == 1 ? "" : "s") sizing…")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .frame(width: 130, alignment: .leading)
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.secondary.opacity(0.08))
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.secondary.opacity(shimmer ? 0.22 : 0.1))
-                        .frame(width: geo.size.width * (shimmer ? 0.6 : 0.2))
-                        .animation(
-                            .easeInOut(duration: 0.85).repeatForever(autoreverses: true),
-                            value: shimmer
-                        )
-                }
-            }
-            .frame(height: 16)
-
-            Spacer()
-                .frame(width: 100)   // aligns with size/percent columns
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-    }
-}
 
 // MARK: — Other Bar
 

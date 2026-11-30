@@ -46,7 +46,7 @@ final class ProcessMonitorIntegrationTests: XCTestCase {
         let me = AppProcess(pid: getpid(), name: "self", path: "", cpuPercent: 0, rawCPU: 0,
                             memoryMB: 1, threads: 1, uid: getuid(), user: "me")
         XCTAssertFalse(monitor.forceKillProcess(me), "must never signal itself")
-        XCTAssertNotNil(monitor.actionMessage)
+        XCTAssertEqual(monitor.actionNotice?.kind, .error, "a refused signal must be reported as an error")
     }
 
     func testForegroundOwnersAreIndependent() {

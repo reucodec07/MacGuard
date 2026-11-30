@@ -112,6 +112,11 @@ struct LoginItemsView: View {
             if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
         }
         .sectionShortcuts(searchFocus: $searchFocused) { manager.refresh() }
+        // Ticked rows that are no longer visible (other filter, search text, item gone after a refresh) must not
+        // stay selected: "Disable Selected" would act on rows the user can't see.
+        .onChange(of: filter)       { _ in pruneSelection() }
+        .onChange(of: searchText)   { _ in pruneSelection() }
+        .onChange(of: manager.items) { _ in pruneSelection() }
         // Disable confirmation — previously `pendingToggle` was set but nothing ever presented it,
         // so switching an item off silently did nothing.
         .confirmationDialog(
@@ -160,6 +165,12 @@ struct LoginItemsView: View {
         } message: {
             Text("Root-level daemons in the selection are handled with a single password prompt.")
         }
+    }
+
+    private func pruneSelection() {
+        let visible = Set(filtered.map(\.id))
+        let kept = multiSelection.filter { visible.contains($0.id) }
+        if kept.count != multiSelection.count { multiSelection = kept }
     }
 
     private func showFeedback(_ msg: String, success: Bool) {
@@ -516,36 +527,4 @@ extension LoginItemsManager {
         .frame(width: 800, height: 600)
 }
 
-// MARK: — Filter Row
-struct FilterRow: View {
-    let label:      String
-    let icon:       String
-    let color:      Color
-    let count:      Int
-    let isSelected: Bool
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundColor(isSelected ? .white : color)
-                .frame(width: 16)
-            Text(label)
-                .fontWeight(isSelected ? .semibold : .regular)
-                .foregroundColor(isSelected ? .white : .primary)
-            Spacer()
-            if count > 0 {
-                Text("\(count)")
-                    .font(.caption)
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .background(isSelected ? Color.white.opacity(0.25) : Color.secondary.opacity(0.15))
-                    .foregroundColor(isSelected ? .white : .secondary)
-                    .clipShape(Capsule())
-            }
-        }
-        .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(isSelected ? Color.accentColor : Color.clear)
-        .cornerRadius(6)
-        .padding(.horizontal, 6)
-        .contentShape(Rectangle())
-    }
-}
