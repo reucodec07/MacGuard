@@ -18,14 +18,21 @@ Built entirely in Swift using SwiftUI, targeting macOS 13+. Direct distribution 
 Real-time process monitoring using two-sample delta CPU measurement — the same method macOS Activity Monitor uses internally.
 
 - CPU% calculated from cumulative `ps time=` ticks delta between polls (not lifetime average)
-- RAM per process; real thread counts via `libproc` for your own processes
+- Memory per process is the **physical footprint** (what Activity Monitor's Memory column shows; `proc_pid_rusage`)
+  for your own processes, falling back to RSS for others; real thread counts via `libproc`
+- **Network**: system-wide download/upload rate and packets/s (from `netstat -ib`, real interfaces only — VPN
+  tunnels and bridges would double-count), per-process download/upload rate in the inspector (from `nettop`).
+  Sampling runs only while the Activity tab or the menu-bar popover is open; if a tool is missing the card says so
+- Load averages under the CPU gauge
 - Sparkline history charts (30 samples)
 - Sort by CPU, RAM, or Threads
 - Hover-reveal Quit button (SIGTERM); Quit / Force Kill in the inspector — only for your own processes
 - Auto-kill threshold — a process above the threshold for 3 polls in a row is asked to quit (SIGTERM);
   only if it keeps going is it force-killed. System and developer tools are protected
 - 2s foreground polling / 30s background polling (several screens can ask for fast polling at once)
-- Real machine-wide CPU % and memory used (from the kernel's host statistics, as Activity Monitor does)
+- Real machine-wide CPU % and memory used (from the kernel's host statistics, as Activity Monitor does). The
+  kernel's 32-bit tick counters wrap after ~50 days of uptime on a many-core Mac; that is handled instead of
+  showing a one-sample 0 %
 
 ### 🗑 App Uninstaller
 Deep app removal that handles every macOS edge case.

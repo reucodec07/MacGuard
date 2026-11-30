@@ -4,6 +4,9 @@ struct ProcessInspector: View {
     let process: AppProcess
     let cpuHistory: [Double]
     let ramHistory: [Double]
+    /// Per-process traffic from `nettop`, when available.
+    var netRate: ProcessNetRate? = nil
+    var netAvailable: Bool = false
     @State private var confirmForceKill = false
 
     // InspectorPane already provides the scroll view and padding.
@@ -55,6 +58,12 @@ struct ProcessInspector: View {
             VStack(alignment: .leading, spacing: 12) {
                 DetailItem(label: "User", value: process.user)
                 DetailItem(label: "Threads", value: "\(process.threads)")
+                if let net = netRate {
+                    DetailItem(label: "Network ↓", value: NetworkStats.rateLabel(net.inBytesPerSec))
+                    DetailItem(label: "Network ↑", value: NetworkStats.rateLabel(net.outBytesPerSec))
+                } else if netAvailable {
+                    DetailItem(label: "Network", value: "idle")
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Path")

@@ -3,6 +3,7 @@ import Foundation
 
 struct MenuBarView: View {
     @ObservedObject var monitor: ProcessMonitor
+    @ObservedObject private var network = NetworkMonitor.shared
     @State private var hoveredProcess: AppProcess?
     
     init(monitor: ProcessMonitor) {
@@ -16,6 +17,8 @@ struct MenuBarView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     statsGrid
+
+                    networkRow
                     
                     processSection
                 }
@@ -88,6 +91,34 @@ struct MenuBarView: View {
                 history: monitor.systemMemoryHistory
             )
         }
+    }
+
+    private var networkRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "network")
+                .font(.system(size: 12))
+                .foregroundColor(.teal)
+            if network.systemAvailable {
+                Label(NetworkStats.rateLabel(network.rates.inBytesPerSec), systemImage: "arrow.down")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Label(NetworkStats.rateLabel(network.rates.outBytesPerSec), systemImage: "arrow.up")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Spacer()
+                Text(NetworkStats.packetLabel(network.rates.inPacketsPerSec + network.rates.outPacketsPerSec))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Network unavailable").font(.system(size: 11)).foregroundColor(.secondary)
+                Spacer()
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .padding(10)
+        .background(.regularMaterial)
+        .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.1), lineWidth: 1))
+        .accessibilityElement(children: .combine)
     }
 
     private var processSection: some View {

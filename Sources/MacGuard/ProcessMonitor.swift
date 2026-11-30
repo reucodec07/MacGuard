@@ -256,7 +256,7 @@ final class ProcessMonitor: ObservableObject {
                 path:       row.command,
                 cpuPercent: smoothed,
                 rawCPU:     rawCPU,
-                memoryMB:   row.rssKB / 1024.0,
+                memoryMB:   ProcessMonitor.footprintMB(pid: row.pid) ?? row.rssKB / 1024.0,
                 threads:    threads,
                 uid:        row.uid,
                 user:       userName(for: row.uid)
@@ -341,6 +341,8 @@ final class ProcessMonitor: ObservableObject {
             lastTicks = ticks
         }
         snap.memoryUsedBytes = ProcessMonitor.readUsedMemory() ?? 0
+        var load = [Double](repeating: 0, count: 3)
+        if getloadavg(&load, 3) == 3 { snap.load1 = load[0]; snap.load5 = load[1]; snap.load15 = load[2] }
         return snap
     }
 
@@ -382,6 +384,19 @@ final class ProcessMonitor: ObservableObject {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         return length > 0 ? String(cString: buffer) : nil
+    }
+
+    /// A process's memory the way Activity Monitor's "Memory" column counts it (physical footprint: resident
+    /// pages + compressed + swapped-out private memory). `ps`'s RSS ignores compression and double-counts
+    /// shared pages, so the two columns disagreed wildly. Only available for the user's own processes;
+    /// others fall back to RSS.
+    private static func footprintMB(pid: Int32) -> Double? {
+        var usage = rusage_info_current()
+        let ok = withUnsafeMutablePointer(to: &usage) { ptr -> Bool in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0) == 0 }
+        }
+        guard ok, usage.ri_phys_footprint > 0 else { return nil }
+        return Double(usage.ri_phys_footprint) / 1_048_576.0
     }
 
     private static func threadCount(pid: Int32) -> Int? {

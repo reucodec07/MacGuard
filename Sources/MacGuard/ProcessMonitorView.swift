@@ -5,6 +5,7 @@ struct ProcessMonitorView: View {
     @State private var searchText = ""
     @ObservedObject private var monitor = ProcessMonitor.shared
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var network = NetworkMonitor.shared
     @State private var hoveredPID: Int32?
     @State private var selectedPID: Int32?
     @State private var showInspector = false
@@ -59,9 +60,11 @@ struct ProcessMonitorView: View {
         .onAppear {
             monitor.beginForeground("activity")
             monitor.start()
+            network.beginForeground("activity")
         }
         .onDisappear {
             monitor.endForeground("activity")
+            network.endForeground("activity")
         }
         .onChange(of: settings.sortMode) { _ in monitor.refresh() }
         .sectionShortcuts(searchFocus: $searchFocused) { monitor.refresh() }
@@ -83,7 +86,9 @@ struct ProcessMonitorView: View {
             ProcessInspector(
                 process: process,
                 cpuHistory: monitor.cpuTrend(for: process),
-                ramHistory: monitor.ramTrend(for: process)
+                ramHistory: monitor.ramTrend(for: process),
+                netRate: network.rate(for: process.pid),
+                netAvailable: network.processDataAvailable
             )
         } else if selectedPID != nil {
             VStack(spacing: 10) {
@@ -170,7 +175,8 @@ struct ProcessMonitorView: View {
                 valueText: String(format: "%.0f", sys.cpuPercent),
                 unit: "% of \(sys.coreCount) cores",
                 color: .blue,
-                history: monitor.systemCPUHistory
+                history: monitor.systemCPUHistory,
+                footnote: String(format: "Load %.2f · %.2f · %.2f", sys.load1, sys.load5, sys.load15)
             )
 
             GaugeCard(
@@ -182,14 +188,7 @@ struct ProcessMonitorView: View {
                 history: monitor.systemMemoryHistory
             )
 
-            GaugeCard(
-                title: "Processes",
-                progress: min(1.0, Double(monitor.allProcesses.count) / 800.0),
-                valueText: "\(monitor.allProcesses.count)",
-                unit: "running",
-                color: .teal,
-                history: []
-            )
+            NetworkCard(network: network)
         }
     }
 
@@ -200,6 +199,11 @@ struct ProcessMonitorView: View {
                 Text(searchText.isEmpty ? "Top Processes" : "Matching Processes")
                     .font(.headline)
                     .foregroundColor(.secondary)
+                if !monitor.allProcesses.isEmpty {
+                    Text("· \(monitor.allProcesses.count) running")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
                 Spacer()
                 if searchText.isEmpty {
                     Menu("Show \(rowLimit)") {
@@ -292,6 +296,7 @@ private struct GaugeCard: View {
     let unit: String
     let color: Color
     let history: [Double]
+    var footnote: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -313,6 +318,14 @@ private struct GaugeCard: View {
                 .tint(color)
                 .scaleEffect(x: 1, y: 0.5, anchor: .center)
 
+            if let footnote = footnote {
+                Text(footnote)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+
             if history.count >= 2 {
                 SparklineView(data: history, color: color, lineWidth: 1, showFill: false)
                     .frame(height: 20)
@@ -327,6 +340,64 @@ private struct GaugeCard: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Color.primary.opacity(0.1), lineWidth: 1)
         )
+    }
+}
+
+private struct NetworkCard: View {
+    @ObservedObject var network: NetworkMonitor
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Network")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.secondary)
+
+            if network.systemAvailable {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down").font(.system(size: 11, weight: .bold)).foregroundColor(.teal)
+                        Text(NetworkStats.rateLabel(network.rates.inBytesPerSec))
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold)).foregroundColor(.orange)
+                        Text(NetworkStats.rateLabel(network.rates.outBytesPerSec))
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                }
+                Text("\(NetworkStats.packetLabel(network.rates.inPacketsPerSec)) in · \(NetworkStats.packetLabel(network.rates.outPacketsPerSec)) out")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                if network.downHistory.count >= 2 {
+                    ZStack {
+                        SparklineView(data: network.downHistory, color: .teal, lineWidth: 1, showFill: false)
+                        SparklineView(data: network.upHistory, color: .orange, lineWidth: 1, showFill: false)
+                    }
+                    .frame(height: 20)
+                    .opacity(0.5)
+                }
+            } else {
+                Text("Unavailable")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Text("MacGuard could not read the interface counters (netstat).")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.regularMaterial)
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
     }
 }
 

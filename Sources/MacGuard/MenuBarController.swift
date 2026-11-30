@@ -89,9 +89,11 @@ class MenuBarController: NSObject, NSPopoverDelegate {
 
     func popoverWillShow(_ notification: Notification) {
         monitor.beginForeground("popover")
+        NetworkMonitor.shared.beginForeground("popover")
     }
 
     func popoverDidClose(_ notification: Notification) {
         monitor.endForeground("popover")
+        NetworkMonitor.shared.endForeground("popover")
     }
 }

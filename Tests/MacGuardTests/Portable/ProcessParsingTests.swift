@@ -120,6 +120,18 @@ final class ProcessParsingTests: XCTestCase {
         XCTAssertEqual(SystemMath.cpuUsagePercent(previous: a, current: reset), 0)
     }
 
+    func testCPUCounterWrapIsASmallStepNotAReset() {
+        // Kernel tick counters are 32-bit and summed over all cores: they wrap, and that must not read as 0 %.
+        let top: UInt64 = 4_294_967_000
+        let a = CPUTicks(user: 1_000, system: 1_000, idle: top, nice: 0)
+        let b = CPUTicks(user: 1_300, system: 1_100, idle: 100, nice: 0)      // idle wrapped: +396, user +300, system +100
+        XCTAssertEqual(SystemMath.cpuUsagePercent(previous: a, current: b), 100.0 * 400.0 / 796.0, accuracy: 0.001)
+        XCTAssertEqual(SystemMath.tickDelta(5, 4_294_967_290), 11)
+        XCTAssertEqual(SystemMath.tickDelta(10, 4), 6)
+        XCTAssertNil(SystemMath.tickDelta(1, 100), "a drop that is not near the wrap point is a reset")
+        XCTAssertEqual(SystemMath.tickDelta(7, 7), 0)
+    }
+
     func testUsedMemoryMatchesActivityMonitorFormula() {
         let used = SystemMath.usedMemoryBytes(internalPages: 1000, purgeablePages: 200,
                                               wiredPages: 300, compressedPages: 100, pageSize: 4096)
