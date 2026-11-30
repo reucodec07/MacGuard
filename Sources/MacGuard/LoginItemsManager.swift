@@ -1,5 +1,10 @@
 import Foundation
 import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import os.log
+
+private let loginItemsLog = Logger(subsystem: "com.macguard", category: "LoginItems")
 
 // MARK: — Types
 
@@ -9,6 +14,16 @@ enum LoginItemType: String, CaseIterable {
     case loginItem       = "LoginItem"
     case backgroundItem  = "BackgroundItem"
     case unknown         = "Unknown"
+
+    init(_ kind: LoginItemKind) {
+        switch kind {
+        case .launchDaemon:   self = .launchDaemon
+        case .launchAgent:    self = .launchAgent
+        case .loginItem:      self = .loginItem
+        case .backgroundItem: self = .backgroundItem
+        case .unknown:        self = .unknown
+        }
+    }
 
     var displayName: String {
         switch self {
@@ -41,8 +56,6 @@ enum LoginItemType: String, CaseIterable {
     var requiresAdmin: Bool { self == .launchDaemon }
 }
 
-import SwiftUI  // Color used above needs this
-
 struct LoginItem: Identifiable, Hashable {
     var id: String { identifier }
     let identifier:      String        // bundle ID / launchd label
@@ -52,6 +65,7 @@ struct LoginItem: Identifiable, Hashable {
     let developerID:     String        // Team ID
     var rawDisposition:  Int           // BTM disposition bitmask
     var associatedApp:   URL?          // resolved .app bundle if found
+    var btmName:         String = ""   // "Name:" from the BTM database
 
     // Disposition bitmask (from sfltool dumpbtm):
     // bit 0 (0x1) = enabled | bit 1 (0x2) = allowed by user
@@ -63,6 +77,7 @@ struct LoginItem: Identifiable, Hashable {
         if let app = associatedApp {
             return app.deletingPathExtension().lastPathComponent
         }
+        if !btmName.isEmpty { return btmName }
         if !developerName.isEmpty { return developerName }
         // Friendly fallback: capitalise the last meaningful segment of the identifier
         return identifier
@@ -89,26 +104,79 @@ struct LoginItem: Identifiable, Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(identifier) }
 }
 
+// MARK: — Directory watching
+
+/// Owns the file-system watchers for the launchd folders and cancels them when released.
+/// (Previously the sources lived on the manager and were never cancelled, so every tab switch —
+/// which creates a new manager — leaked three file descriptors.)
+final class DirectoryWatchers {
+    private var sources: [DispatchSourceFileSystemObject] = []
+    private var pending: DispatchWorkItem?
+    private let onChange: () -> Void
+
+    var count: Int { sources.count }
+
+    init(paths: [String], onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        for path in paths {
+            let fd = open(path, O_EVTONLY)
+            if fd == -1 {
+                loginItemsLog.error("Failed to open watcher for \(path, privacy: .public)")
+                continue
+            }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete],
+                queue: DispatchQueue.main
+            )
+            source.setEventHandler { [weak self] in self?.scheduleChange() }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            sources.append(source)
+        }
+    }
+
+    private func scheduleChange() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.onChange() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    deinit {
+        pending?.cancel()
+        for source in sources { source.cancel() }
+    }
+}
+
 // MARK: — LoginItemsManager
-import UniformTypeIdentifiers
-import os.log
-import os.signpost
+
+struct LoginItemsSnapshot {
+    var items: [LoginItem]
+    var message: String
+    var usedBTM: Bool
+}
 
 @MainActor
 class LoginItemsManager: ObservableObject {
+    /// Shared so the Login Items and Startup tabs show the same data and switching tabs does not
+    /// trigger a full re-scan (every tab switch used to create a fresh manager and reload).
+    static let shared = LoginItemsManager()
+
     @Published var items:         [LoginItem] = []
     @Published var isLoading      = false
     @Published var statusMessage  = ""
     @Published var needsFDA       = false   // Full Disk Access required for BTM
+    @Published var hasLoadedOnce  = false
 
     private let uid = getuid()
     nonisolated private let logger = Logger(subsystem: "com.macguard", category: "LoginItems")
-    
+
     // Refresh generation token for overlapping cancellations
     private var refreshGeneration = 0
     private var currentRefreshTask: Task<Void, Never>?
-    private var sources: [DispatchSourceFileSystemObject] = []
-    
+    private var watchers: DirectoryWatchers?
+
     #if DEBUG
     var refreshCount = 0
     var btmParseCount = 0
@@ -118,7 +186,7 @@ class LoginItemsManager: ObservableObject {
             "refreshCount": refreshCount,
             "btmParseCount": btmParseCount,
             "lastRefreshDuration": lastRefreshDuration,
-            "watchedPaths": sources.count
+            "watchedPaths": watchers?.count ?? 0
         ]
     }
     #endif
@@ -129,30 +197,9 @@ class LoginItemsManager: ObservableObject {
 
     private func setupWatchers(paths overridePaths: [String]? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = ["/Library/LaunchDaemons", "/Library/LaunchAgents", "\(home)/Library/LaunchAgents"]
-        
-        for path in paths {
-            let fd = open(path, O_EVTONLY)
-            if fd == -1 {
-                logger.error("Failed to open watcher for \(path): \(String(cString: strerror(errno)))")
-                continue 
-            }
-            
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .rename],
-                queue: DispatchQueue.main
-            )
-            var debounceWorkItem: DispatchWorkItem?
-            source.setEventHandler { [weak self] in
-                debounceWorkItem?.cancel()
-                let task = DispatchWorkItem { self?.refresh() }
-                debounceWorkItem = task
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
-            }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            sources.append(source)
+        let paths = overridePaths ?? ["/Library/LaunchDaemons", "/Library/LaunchAgents", "\(home)/Library/LaunchAgents"]
+        watchers = DirectoryWatchers(paths: paths) { [weak self] in
+            Task { @MainActor in self?.refresh() }
         }
     }
 
@@ -164,254 +211,179 @@ class LoginItemsManager: ObservableObject {
         #if DEBUG
         refreshCount += 1
         #endif
-        
+
         currentRefreshTask?.cancel()
-        currentRefreshTask = Task { await asyncRefresh(generation: gen) }
+        isLoading = true
+        statusMessage = items.isEmpty ? "Loading background tasks…" : statusMessage
+        let started = Date()
+
+        // Items are kept on screen while the new scan runs (the old code blanked the list on every
+        // refresh, including each file-system event).
+        currentRefreshTask = Task { [weak self] in
+            let snapshot = await LoginItemsManager.collect()
+            guard let self = self else { return }
+            guard gen == self.refreshGeneration, !Task.isCancelled else {
+                self.logger.debug("Discarding stale refresh results (generation \(gen))")
+                return
+            }
+            self.items         = snapshot.items
+            self.statusMessage = snapshot.message
+            self.needsFDA      = !snapshot.usedBTM
+            self.isLoading     = false
+            self.hasLoadedOnce = true
+            #if DEBUG
+            if snapshot.usedBTM { self.btmParseCount += 1 }
+            self.lastRefreshDuration = Date().timeIntervalSince(started)
+            #endif
+            self.logger.debug("Refresh complete in \(Date().timeIntervalSince(started))s total.")
+        }
     }
 
-    @MainActor
-    private func asyncRefresh(generation: Int) async {
-        isLoading     = true
-        statusMessage = "Loading background tasks…"
-        items         = []
-        needsFDA      = false
-
-        let t0 = Date()
-        #if DEBUG
-        let start = Date()
-        #endif
-        let (sortedItems, msg, fda) = await Task(priority: .userInitiated) { [logger] () -> ([LoginItem], String, Bool) in
-            let signposter = OSSignposter(logger: logger)
-            let spSys = signposter.beginInterval("SystemCache_build", id: .exclusive)
-            
-            // 1. Get Loaded Labels
-            let userList = await ProcessRunner.shared.run("/bin/launchctl", ["list"]).stdout
-            let loadedLabels = Set(
-                userList.components(separatedBy: "\n")
-                    .compactMap { line -> String? in
-                        let cols = line.components(separatedBy: "\t")
-                        return cols.count >= 3 ? cols[2].trimmingCharacters(in: .whitespaces) : nil
-                    }
-                    .filter { !$0.isEmpty && $0 != "Label" }
-            )
-            
-            // System Cache single-pass execution
-            let tCache = Date()
-            let systemCache = await LoginItemsCaches.shared.getSystemCache()
-            
-            let cpuCnt = max(2, ProcessInfo.processInfo.activeProcessorCount)
-            let fallbackLimiter = ConcurrentLimiter(limit: min(4, cpuCnt))
-            logger.debug("System cache built in \(Date().timeIntervalSince(tCache))s")
-            signposter.endInterval("SystemCache_build", spSys)
-
-            var appCache = await LoginItemsCaches.shared.getAppCache()
-            var parsed = [LoginItem]()
-            var usedBTM = false
-            
-            let spBtm = signposter.beginInterval("BTM_dump", id: .exclusive)
-            let tBtm = Date()
-            // 2. Dump BTM
-            let btmOutput = await ProcessRunner.shared.run("/usr/bin/sfltool", ["dumpbtm"], timeout: 5.0).stdout
-            logger.debug("Dump BTM finished in \(Date().timeIntervalSince(tBtm))s")
-
-            if btmOutput.contains("Entry[") || btmOutput.contains("identifier:") {
-                let tParse = Date()
-                parsed = await Self.parseBTM(btmOutput, loadedLabels: loadedLabels, systemCache: systemCache, fallbackLimiter: fallbackLimiter, cache: &appCache)
-                #if DEBUG
-                btmParseCount += 1
-                #endif
-                logger.debug("Parse BTM finished in \(Date().timeIntervalSince(tParse))s")
-                usedBTM = true
-            } else if btmOutput.lowercased().contains("operation not permitted") ||
-                      btmOutput.lowercased().contains("permission denied") ||
-                      btmOutput.isEmpty {
-                // Fall through to directory scan only (Full Disk Access missing)
-            }
-            signposter.endInterval("BTM_dump", spBtm)
-            
-            let spDir = signposter.beginInterval("DirScan", id: .exclusive)
-            let tScan = Date()
-            // 3. Scan Plist Directories
-            let supplemental = await Self.scanPlistDirectories(loadedLabels: loadedLabels, systemCache: systemCache, fallbackLimiter: fallbackLimiter)
-            logger.debug("Directory Scan finished in \(Date().timeIntervalSince(tScan))s")
-            signposter.endInterval("DirScan", spDir)
-            
-            var knownIDs = Set(parsed.map { $0.identifier })
-            for item in supplemental where !knownIDs.contains(item.identifier) {
-                parsed.append(item)
-                knownIDs.insert(item.identifier)
-            }
-
-            // 4. Resolve Associated Apps Concurrently
-            let spApp = signposter.beginInterval("AssocApp_resolve", id: .exclusive)
-            let uniqueIDs = Array(Set(parsed.map { $0.identifier }).filter { appCache[$0] == nil })
-            
-            await withTaskGroup(of: (String, URL?).self) { group in
-                var active = 0
-                for ident in uniqueIDs {
-                    if active >= min(4, cpuCnt) {
-                        if let res = await group.next(), let url = res.1 { appCache[res.0] = url }
-                        active -= 1
-                    }
-                    group.addTask {
-                        let url = await Self.findAssociatedApp(identifier: ident)
-                        return (ident, url)
-                    }
-                    active += 1
+    /// All the heavy lifting. `nonisolated`, so — unlike the old implementation, whose child Task
+    /// inherited the main actor — plist parsing, directory scans and app lookups run off the main thread.
+    nonisolated static func collect() async -> LoginItemsSnapshot {
+        // 1. Currently loaded labels in the user domain
+        let userList = await ProcessRunner.shared.run("/bin/launchctl", ["list"]).stdout
+        let loadedLabels = Set(
+            userList.components(separatedBy: "\n")
+                .compactMap { line -> String? in
+                    let cols = line.components(separatedBy: "\t")
+                    return cols.count >= 3 ? cols[2].trimmingCharacters(in: .whitespaces) : nil
                 }
-                for await res in group {
-                    if let url = res.1 { appCache[res.0] = url }
-                }
-            }
-            
-            await LoginItemsCaches.shared.updateAppCache(appCache)
-            
-            for i in parsed.indices {
-                if let url = appCache[parsed[i].identifier] {
-                    parsed[i].associatedApp = url
-                }
-            }
-            signposter.endInterval("AssocApp_resolve", spApp)
+                .filter { !$0.isEmpty && $0 != "Label" }
+        )
 
-            let spSort = signposter.beginInterval("Merge_sort", id: .exclusive)
-            // Filter out Apple's own system services
-            let filtered = parsed.filter { item in
-                guard let url = item.plistURL else { return true }
-                return !url.path.hasPrefix("/System/Library")
-            }
+        let systemCache = await LoginItemsCaches.shared.getSystemCache()
+        let appIndex    = await LoginItemsCaches.shared.getAppIndex()
+        let limiter     = ConcurrentLimiter(limit: 4)
 
-            let sorted = filtered.sorted {
-                if $0.isEnabled != $1.isEnabled { return $0.isEnabled }
-                if $0.type != $1.type {
-                    let order: [LoginItemType] = [.launchDaemon, .launchAgent, .loginItem, .backgroundItem, .unknown]
-                    let li = order.firstIndex(of: $0.type) ?? 99
-                    let ri = order.firstIndex(of: $1.type) ?? 99
-                    return li < ri
-                }
-                return $0.displayName.lowercased() < $1.displayName.lowercased()
-            }
-
-            let enabledCnt  = sorted.filter { $0.isEnabled }.count
-            let disabledCnt = sorted.filter { !$0.isEnabled }.count
-            let adminCnt    = sorted.filter { $0.type.requiresAdmin }.count
-            var msg         = "\(sorted.count) items · \(enabledCnt) enabled · \(disabledCnt) disabled"
-            if adminCnt > 0 { msg += " · \(adminCnt) need admin" }
-            if !usedBTM     { msg += " · (BTM unavailable — grant Full Disk Access for full results)" }
-            signposter.endInterval("Merge_sort", spSort)
-            
-            return (sorted, msg, !usedBTM)
-        }.value
-        
-        guard generation == refreshGeneration, !Task.isCancelled else {
-            logger.debug("Discarding stale refresh results (generation \(generation))")
-            return
+        // 2. Background Task Management database
+        var scratch = [String: URL]()
+        var parsed  = [LoginItem]()
+        var usedBTM = false
+        let btmOutput = await ProcessRunner.shared.run("/usr/bin/sfltool", ["dumpbtm"], timeout: 10.0).stdout
+        if btmOutput.contains("Entry[") || btmOutput.lowercased().contains("identifier:") {
+            parsed  = await parseBTM(btmOutput, loadedLabels: loadedLabels, systemCache: systemCache,
+                                     fallbackLimiter: limiter, cache: &scratch)
+            usedBTM = !parsed.isEmpty
         }
-        
-        self.items         = sortedItems
-        self.statusMessage = msg
-        self.needsFDA      = fda
-        self.isLoading     = false
-        #if DEBUG
-        self.lastRefreshDuration = Date().timeIntervalSince(start)
-        #endif
-        self.logger.debug("Refresh complete in \(Date().timeIntervalSince(t0))s total.")
+
+        // 3. Directory scan (always — also fills in anything BTM could not show us)
+        let supplemental = await scanPlistDirectories(loadedLabels: loadedLabels, systemCache: systemCache,
+                                                      fallbackLimiter: limiter)
+        parsed = dedupe(parsed + supplemental)
+
+        // 3b. launchd's own enable/disable overrides are authoritative for plist-backed items — they are
+        //     exactly what MacGuard's toggles change. (BTM tracks user approval and can lag behind.)
+        let disabledUser = LaunchctlDisabledDB.disabledLabels(
+            from: await ProcessRunner.shared.run("/bin/launchctl", ["print-disabled", "gui/\(getuid())"], timeout: 5).stdout)
+        let disabledSystem = LaunchctlDisabledDB.disabledLabels(
+            from: await ProcessRunner.shared.run("/bin/launchctl", ["print-disabled", "system"], timeout: 5).stdout)
+        for i in parsed.indices where parsed[i].plistURL != nil {
+            let overridden = parsed[i].type == .launchDaemon
+                ? disabledSystem.contains(parsed[i].identifier)
+                : disabledUser.contains(parsed[i].identifier)
+            if overridden { parsed[i].rawDisposition &= ~0x1 }
+        }
+
+        // 4. Associate each item with its app from the in-memory index (no per-item disk scans)
+        for i in parsed.indices where parsed[i].associatedApp == nil {
+            parsed[i].associatedApp = appIndex.lookup(identifier: parsed[i].identifier)
+        }
+
+        // 5. Hide Apple's own system services, sort
+        let filtered = parsed.filter { item in
+            guard let url = item.plistURL else { return true }
+            return !url.path.hasPrefix("/System/Library")
+        }
+
+        let order: [LoginItemType] = [.launchDaemon, .launchAgent, .loginItem, .backgroundItem, .unknown]
+        let sorted = filtered.sorted {
+            if $0.isEnabled != $1.isEnabled { return $0.isEnabled }
+            if $0.type != $1.type {
+                let li = order.firstIndex(of: $0.type) ?? 99
+                let ri = order.firstIndex(of: $1.type) ?? 99
+                return li < ri
+            }
+            return $0.displayName.lowercased() < $1.displayName.lowercased()
+        }
+
+        let enabledCnt  = sorted.filter { $0.isEnabled }.count
+        let disabledCnt = sorted.count - enabledCnt
+        let adminCnt    = sorted.filter { $0.type.requiresAdmin }.count
+        var msg = "\(sorted.count) items · \(enabledCnt) enabled · \(disabledCnt) disabled"
+        if adminCnt > 0 { msg += " · \(adminCnt) need admin" }
+        if !usedBTM     { msg += " · (BTM unavailable — grant Full Disk Access for full results)" }
+
+        return LoginItemsSnapshot(items: sorted, message: msg, usedBTM: usedBTM)
     }
 
     // MARK: — Parsing
-    
-    static func parseBTM(_ output: String, loadedLabels: Set<String>, systemCache: Set<String>, fallbackLimiter: ConcurrentLimiter, cache: inout [String: URL]) async -> [LoginItem] {
+
+    nonisolated static func parseBTM(_ output: String, loadedLabels: Set<String>, systemCache: Set<String>,
+                                     fallbackLimiter: ConcurrentLimiter, cache: inout [String: URL]) async -> [LoginItem] {
         let fm = FileManager.default
         var results = [LoginItem]()
-        let blocks = output.split(separator: "\n\n", omittingEmptySubsequences: true)
-        let ws = CharacterSet.whitespaces
+        var daemonProbes = 0
 
-        for block in blocks {
-            let blockStr = String(block)
-            guard blockStr.range(of: "identifier:", options: .caseInsensitive) != nil || blockStr.range(of: "url:", options: .caseInsensitive) != nil else { continue }
-            let lines = blockStr.split(separator: "\n", omittingEmptySubsequences: true)
+        for entry in BTMParser.parse(output) where !entry.isDeveloperHeader {
+            let path = entry.resolvedPath
 
-            var rawURL    = ""
-            var rawType   = ""
-            var disp      = 0
-            var ident     = ""
-            var devName   = ""
-            var devID     = ""
-
-            for line in lines {
-                let t = String(line).trimmingCharacters(in: ws)
-                
-                if t.range(of: "url:", options: [.caseInsensitive, .anchored]) != nil              { rawURL  = Self.val(t, "url:") }
-                else if t.range(of: "type:", options: [.caseInsensitive, .anchored]) != nil             { rawType = Self.val(t, "type:") }
-                else if t.range(of: "identifier:", options: [.caseInsensitive, .anchored]) != nil       { ident   = Self.val(t, "identifier:") }
-                else if t.range(of: "developer name:", options: [.caseInsensitive, .anchored]) != nil   { devName = Self.val(t, "developer name:") }
-                else if t.range(of: "developer id:", options: [.caseInsensitive, .anchored]) != nil     { devID   = Self.val(t, "developer id:") }
-                else if t.range(of: "team identifier:", options: [.caseInsensitive, .anchored]) != nil  { devID   = Self.val(t, "team identifier:") }
-                else if t.range(of: "disposition:", options: [.caseInsensitive, .anchored]) != nil {
-                    let tl = t.lowercased()
-                    if let hexToken = t.components(separatedBy: "]").last?
-                        .trimmingCharacters(in: ws).lowercased(),
-                       hexToken.hasPrefix("0x"),
-                       let val = Int(hexToken.dropFirst(2), radix: 16) {
-                        disp = val
-                    } else {
-                        if tl.contains("enabled")  && !tl.contains("not enabled")  { disp |= 0x1 }
-                        if tl.contains("allowed")  && !tl.contains("not allowed")  { disp |= 0x2 }
-                        if tl.contains("visible")  && !tl.contains("not visible")  { disp |= 0x4 }
-                    }
+            var plistURL: URL?
+            var appURL: URL?
+            if !path.isEmpty && fm.fileExists(atPath: path) {
+                if path.hasSuffix(".plist") {
+                    plistURL = URL(fileURLWithPath: path)
+                } else {
+                    // Login-item helper / app bundle: remember the app, but never treat it as a plist
+                    // (toggling would otherwise try to `launchctl bootstrap` an .app).
+                    appURL = AppIndex.enclosingApp(forPath: path)
                 }
             }
 
-            guard !ident.isEmpty || !rawURL.isEmpty else { continue }
+            var ident = entry.cleanIdentifier
+            if ident.isEmpty, let u = plistURL { ident = u.deletingPathExtension().lastPathComponent }
+            guard !ident.isEmpty else { continue }
 
-            let plistPath = rawURL
-                .replacingOccurrences(of: "file://", with: "")
-                .removingPercentEncoding ?? rawURL.replacingOccurrences(of: "file://", with: "")
-            let plistURL: URL? = plistPath.isEmpty ? nil : {
-                let u = URL(fileURLWithPath: plistPath)
-                return fm.fileExists(atPath: u.path) ? u : nil
-            }()
+            let itemType = LoginItemType(BTMParser.kind(urlPath: path, btmType: entry.type))
 
-            if ident.isEmpty, let u = plistURL {
-                ident = u.deletingPathExtension().lastPathComponent
-            }
+            var disposition = entry.disposition
+            if disposition == 0 && loadedLabels.contains(ident) { disposition = 0x3 }
 
-            let itemType = Self.deriveType(urlPath: plistPath, btmType: rawType)
-
-            var finalDisp = disp
-            if disp == 0 && loadedLabels.contains(ident) { finalDisp = 0x3 }
-            
-            // SYSTEM-domain probe for BTM daemons if disp doesn't say it's enabled
-            if (disp & 0x1) == 0 && itemType == .launchDaemon {
+            // SYSTEM-domain probe for daemons whose BTM disposition does not say "enabled"
+            if (disposition & 0x1) == 0 && itemType == .launchDaemon {
                 if !systemCache.isEmpty {
-                    if systemCache.contains(ident) {
-                        finalDisp |= 0x3 // Force enabled/allowed flag
+                    if systemCache.contains(ident) { disposition |= 0x3 }
+                } else if daemonProbes < 20 {      // bounded: each probe can cost a 2 s timeout
+                    daemonProbes += 1
+                    let loaded = await fallbackLimiter.execute { () async -> Bool in
+                        let out = await ProcessRunner.shared.run("/bin/launchctl", ["print", "system/\(ident)"], timeout: 2.0).stdout
+                        return !out.contains("Bad request") && !out.contains("Could not find")
                     }
-                } else {
-                    let loaded = await fallbackLimiter.execute {
-                        let sysOut = await ProcessRunner.shared.run("/bin/launchctl", ["print", "system/\(ident)"], timeout: 2.0).stdout
-                        return !sysOut.contains("Bad request") && !sysOut.contains("Could not find")
-                    }
-                    if loaded { finalDisp |= 0x3 }
+                    if loaded { disposition |= 0x3 }
                 }
             }
 
             results.append(LoginItem(
-                identifier:    ident,
-                plistURL:      plistURL,
-                type:          itemType,
-                developerName: devName,
-                developerID:   devID,
-                rawDisposition: finalDisp,
-                associatedApp: nil
+                identifier:     ident,
+                plistURL:       plistURL,
+                type:           itemType,
+                developerName:  entry.developerName,
+                developerID:    entry.teamID,
+                rawDisposition: disposition,
+                associatedApp:  appURL,
+                btmName:        entry.name
             ))
         }
         return results
     }
 
-    private static func scanPlistDirectories(loadedLabels: Set<String>, systemCache: Set<String>, fallbackLimiter: ConcurrentLimiter) async -> [LoginItem] {
+    nonisolated private static func scanPlistDirectories(loadedLabels: Set<String>, systemCache: Set<String>,
+                                                         fallbackLimiter: ConcurrentLimiter) async -> [LoginItem] {
         let fm   = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var results = [LoginItem]()
+        var daemonProbes = 0
 
         let dirs: [(String, LoginItemType)] = [
             ("/Library/LaunchDaemons",         .launchDaemon),
@@ -421,32 +393,30 @@ class LoginItemsManager: ObservableObject {
 
         for (dirPath, type) in dirs {
             let dirURL = URL(fileURLWithPath: dirPath)
-            guard let plists = try? fm.contentsOfDirectory(
-                at: dirURL, includingPropertiesForKeys: nil) else { continue }
+            guard let plists = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else { continue }
 
             for plist in plists where plist.pathExtension == "plist" {
                 var label = plist.deletingPathExtension().lastPathComponent
+                var app: URL?
                 if let data = try? Data(contentsOf: plist),
-                   let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                   let l = root["Label"] as? String {
-                    label = l
+                   let root = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] {
+                    if let l = root["Label"] as? String, !l.isEmpty { label = l }
+                    let program = (root["Program"] as? String) ?? (root["ProgramArguments"] as? [String])?.first ?? ""
+                    if !program.isEmpty { app = AppIndex.enclosingApp(forPath: program) }
                 }
 
-                let isLoaded = loadedLabels.contains(label)
-                var systemLoaded = false
-                if type == .launchDaemon {
+                var loaded = loadedLabels.contains(label)
+                if type == .launchDaemon && !loaded {
                     if !systemCache.isEmpty {
-                        systemLoaded = systemCache.contains(label)
-                    } else {
-                        systemLoaded = await fallbackLimiter.execute {
+                        loaded = systemCache.contains(label)
+                    } else if daemonProbes < 20 {
+                        daemonProbes += 1
+                        loaded = await fallbackLimiter.execute { () async -> Bool in
                             let out = await ProcessRunner.shared.run("/bin/launchctl", ["print", "system/\(label)"], timeout: 2.0).stdout
                             return !out.contains("Bad request") && !out.contains("Could not find")
                         }
                     }
                 }
-
-                let loaded = isLoaded || systemLoaded
-                let disposition = loaded ? 0x3 : 0x2
 
                 results.append(LoginItem(
                     identifier:     label,
@@ -454,142 +424,143 @@ class LoginItemsManager: ObservableObject {
                     type:           type,
                     developerName:  "",
                     developerID:    "",
-                    rawDisposition: disposition,
-                    associatedApp:  nil
+                    rawDisposition: loaded ? 0x3 : 0x2,
+                    associatedApp:  app
                 ))
             }
         }
         return results
     }
 
-    // MARK: — Type derivation
-    static func deriveType(urlPath: String, btmType: String) -> LoginItemType {
-        if urlPath.contains("/LaunchDaemons/")           { return .launchDaemon   }
-        if urlPath.contains("/LaunchAgents/")            { return .launchAgent    }
-        let t = btmType.lowercased()
-        if t == "app" || t == "login-item" || t == "loginitem" { return .loginItem }
-        if t == "background" || t == "backgrounditem"    { return .backgroundItem }
-        return .unknown
-    }
-
-    // MARK: — Find associated .app
-    @MainActor
-    private static func nsWorkspaceURL(for identifier: String) -> URL? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
-    }
-
-    private static func findAssociatedApp(identifier: String) async -> URL? {
-        // 1. O(1) exact match
-        if let url = nsWorkspaceURL(for: identifier) {
-            return url
+    /// One row per identifier. `LoginItem.id` (and the Startup tab's `ScoredLoginItem.id`) *is* the
+    /// identifier, and SwiftUI misbehaves with duplicate ids in a List/ForEach. Duplicates are real: the
+    /// same label can appear in BTM for several users and again in the launchd folder scan. Keep the
+    /// most informative record (has a plist, then enabled, then has an app), preserving first-seen order.
+    nonisolated static func dedupe(_ items: [LoginItem]) -> [LoginItem] {
+        func richness(_ item: LoginItem) -> Int {
+            (item.plistURL != nil ? 4 : 0) + (item.isEnabled ? 2 : 0) + (item.associatedApp != nil ? 1 : 0)
         }
-
-        let fm   = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let parts = identifier.components(separatedBy: ".")
-            .filter { $0.count > 2 }
-            .map    { $0.lowercased() }
-
-        for dir in ["/Applications", "\(home)/Applications"] {
-            guard let items = try? fm.contentsOfDirectory(
-                at: URL(fileURLWithPath: dir),
-                includingPropertiesForKeys: nil) else { continue }
-            for item in items where item.pathExtension == "app" {
-                let plist = item.appendingPathComponent("Contents/Info.plist")
-                if let dict = NSDictionary(contentsOf: plist),
-                   let bid  = dict["CFBundleIdentifier"] as? String {
-                    if bid.lowercased() == identifier.lowercased()   {
-                        return item
-                    }
-                    if identifier.lowercased().hasPrefix(bid.lowercased()) {
-                        return item
-                    }
-                }
-                let appName = item.deletingPathExtension().lastPathComponent.lowercased()
-                if parts.contains(where: { appName.contains($0) }) {
-                    return item
-                }
+        var order: [String] = []
+        var best: [String: LoginItem] = [:]
+        for item in items {
+            if let existing = best[item.identifier] {
+                if richness(item) > richness(existing) { best[item.identifier] = item }
+            } else {
+                best[item.identifier] = item
+                order.append(item.identifier)
             }
         }
-        return nil
+        return order.compactMap { best[$0] }
     }
 
-    private static func val(_ line: String, _ prefix: String) -> String {
-        line.replacingOccurrences(of: prefix, with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
+    // MARK: — Type derivation
+
+    nonisolated static func deriveType(urlPath: String, btmType: String) -> LoginItemType {
+        LoginItemType(BTMParser.kind(urlPath: urlPath, btmType: btmType))
     }
 
-    // MARK: — Toggle
+    // MARK: — Launchctl helpers
+
+    private var userDomain: String { "gui/\(uid)" }
+
+    private func launchctl(_ args: [String]) async -> RunResult {
+        await ProcessRunner.shared.run("/bin/launchctl", args, timeout: 8.0)
+    }
+
+    private func managedElsewhere(_ item: LoginItem) -> (success: Bool, message: String) {
+        openSystemSettings()
+        return (false, "“\(item.displayName)” is managed by its own app. Switch it in System Settings ▸ General ▸ Login Items.")
+    }
+
+    // MARK: — Enable / disable
+
+    private func enable(_ item: LoginItem) async -> (success: Bool, message: String) {
+        guard let plist = item.plistURL else { return managedElsewhere(item) }
+
+        var success = false
+        if item.type.requiresAdmin {
+            let script = LaunchctlScripts.enable([LaunchctlScripts.Daemon(label: item.identifier, plistPath: plist.path)])
+            success = await ProcessRunner.shared.runAdminScript(script).success
+        } else {
+            let enabled = await launchctl(["enable", "\(userDomain)/\(item.identifier)"])
+            if enabled.exitCode == 0 {
+                let booted = await launchctl(["bootstrap", userDomain, plist.path])
+                if booted.exitCode == 0 {
+                    success = true
+                } else {
+                    // "already bootstrapped" is fine — check it is actually present.
+                    success = await launchctl(["print", "\(userDomain)/\(item.identifier)"]).exitCode == 0
+                }
+            }
+            if !success {
+                success = await launchctl(["load", "-w", plist.path]).exitCode == 0
+            }
+        }
+        return (success, success ? "✅ \(item.displayName) enabled" : "❌ Failed to enable \(item.displayName)")
+    }
+
+    private func disableUserItem(_ item: LoginItem) async -> Bool {
+        guard let plist = item.plistURL else { return false }
+        _ = await launchctl(["bootout", "\(userDomain)/\(item.identifier)"])      // may not be loaded — fine
+        var success = await launchctl(["disable", "\(userDomain)/\(item.identifier)"]).exitCode == 0
+        if !success {
+            success = await launchctl(["unload", "-w", plist.path]).exitCode == 0
+        }
+        return success
+    }
+
+    private func disable(_ item: LoginItem) async -> (success: Bool, message: String) {
+        guard let plist = item.plistURL else { return managedElsewhere(item) }
+
+        var success = false
+        if item.type.requiresAdmin {
+            let script = LaunchctlScripts.disable([LaunchctlScripts.Daemon(label: item.identifier, plistPath: plist.path)])
+            success = await ProcessRunner.shared.runAdminScript(script).success
+        } else {
+            // The old code reported success unconditionally here, even when every command failed.
+            success = await disableUserItem(item)
+        }
+        return (success, success ? "✅ \(item.displayName) disabled" : "❌ Failed to disable \(item.displayName)")
+    }
 
     func toggle(_ item: LoginItem, completion: @escaping (Bool, String) -> Void) {
         Task {
-            let res = item.isEnabled ? await disable(item, refreshAfter: true) : await enable(item, refreshAfter: true)
+            let res = item.isEnabled ? await disable(item) : await enable(item)
+            if res.success { refresh() }
             completion(res.success, res.message)
         }
     }
 
-    private func enable(_ item: LoginItem, refreshAfter: Bool = true) async -> (success: Bool, message: String) {
-        var success = false
+    /// Disables several items. User-level items one by one; all LaunchDaemons in a *single* admin
+    /// script so the user is asked for their password once, not once per daemon.
+    func disableMany(_ targets: [LoginItem], completion: @escaping (_ succeeded: Int, _ failed: Int) -> Void) {
+        Task {
+            var ok = 0
+            var bad = 0
+            var daemons: [LoginItem] = []
 
-        if let plist = item.plistURL {
-            if item.type.requiresAdmin {
-                let lines = ["launchctl load -w '\(plist.path.esc)' 2>/dev/null", "echo \"OK\""]
-                let res = await ProcessRunner.shared.runAdminScript(lines)
-                success = res.success
-            } else {
-                let domain = "gui/\(self.uid)"
-                _ = await ProcessRunner.shared.run("/bin/launchctl", ["enable", "\(domain)/\(item.identifier)"], timeout: 5.0)
-                let res = await ProcessRunner.shared.run("/bin/launchctl", ["bootstrap", domain, plist.path], timeout: 5.0)
-                success = res.exitCode == 0
-                if !success {
-                    let res2 = await ProcessRunner.shared.run("/bin/launchctl", ["load", "-w", plist.path], timeout: 5.0)
-                    success  = res2.exitCode == 0
-                }
+            for item in targets where item.isEnabled {
+                guard item.plistURL != nil else { bad += 1; continue }
+                if item.type.requiresAdmin { daemons.append(item); continue }
+                if await disableUserItem(item) { ok += 1 } else { bad += 1 }
             }
-        } else {
-            let domain = "gui/\(self.uid)"
-            let res = await ProcessRunner.shared.run("/bin/launchctl", ["enable", "\(domain)/\(item.identifier)"], timeout: 5.0)
-            success = res.exitCode == 0
-        }
 
-        if success && refreshAfter { refresh() }
-        let msg = success ? "✅ \(item.displayName) enabled" : "❌ Failed to enable \(item.displayName)"
-        return (success, msg)
-    }
-
-    private func disable(_ item: LoginItem, refreshAfter: Bool = true) async -> (success: Bool, message: String) {
-        var success = false
-
-        if let plist = item.plistURL {
-            if item.type.requiresAdmin {
-                let lines = ["launchctl unload -w '\(plist.path.esc)' 2>/dev/null", "echo \"OK\""]
-                let res = await ProcessRunner.shared.runAdminScript(lines)
-                success = res.success
-            } else {
-                let domain = "gui/\(self.uid)"
-                _ = await ProcessRunner.shared.run("/bin/launchctl", ["bootout",  "\(domain)/\(item.identifier)"], timeout: 5.0)
-                _ = await ProcessRunner.shared.run("/bin/launchctl", ["disable",  "\(domain)/\(item.identifier)"], timeout: 5.0)
-                let res = await ProcessRunner.shared.run("/bin/launchctl", ["unload", "-w", plist.path], timeout: 5.0)
-                success = res.exitCode == 0 || res.stderr.isEmpty || res.stderr.contains("Could not find specified service")
-                if res.exitCode != 0 {
-                    self.logger.warning("Unload returned non-zero for \(item.identifier) via \(res.stderr). Assuming gracefully disabled.")
-                    success = true
-                }
+            if !daemons.isEmpty {
+                let spec = daemons.map { LaunchctlScripts.Daemon(label: $0.identifier, plistPath: $0.plistURL?.path) }
+                let res = await ProcessRunner.shared.runAdminScript(LaunchctlScripts.disable(spec))
+                if res.success { ok += daemons.count } else { bad += daemons.count }
             }
-        } else {
-            let domain = "gui/\(self.uid)"
-            let res = await ProcessRunner.shared.run("/bin/launchctl", ["disable", "\(domain)/\(item.identifier)"], timeout: 5.0)
-            success = res.exitCode == 0
-        }
 
-        if success && refreshAfter { refresh() }
-        let msg = success ? "✅ \(item.displayName) disabled" : "❌ Failed to disable \(item.displayName)"
-        return (success, msg)
+            refresh()
+            completion(ok, bad)
+        }
     }
 
     // MARK: — Remove
+
     func remove(_ item: LoginItem, completion: @escaping (Bool, String) -> Void) {
         guard let plist = item.plistURL else {
-            completion(false, "❌ No plist file — cannot remove (SMAppService items must be removed by the app itself)")
+            completion(false, "❌ No plist file — cannot remove (items registered by an app must be removed by that app, or in System Settings ▸ Login Items)")
             return
         }
 
@@ -597,29 +568,28 @@ class LoginItemsManager: ObservableObject {
             var success = false
 
             if item.type.requiresAdmin {
-                let e = plist.path.esc
-                let lines = [
-                    "launchctl bootout system/'\(item.identifier.esc)' 2>/dev/null",
-                    "launchctl unload -w '\(e)' 2>/dev/null",
-                    "rm -f '\(e)'"
-                ]
-                let res = await ProcessRunner.shared.runAdminScript(lines)
-                success = res.success
+                let script = LaunchctlScripts.remove([LaunchctlScripts.Daemon(label: item.identifier, plistPath: plist.path)])
+                success = await ProcessRunner.shared.runAdminScript(script).success
             } else {
-                let domain = "gui/\(self.uid)"
-                _ = await ProcessRunner.shared.run("/bin/launchctl", ["bootout", "\(domain)/\(item.identifier)"], timeout: 5.0)
-                _ = await ProcessRunner.shared.run("/bin/launchctl", ["disable", "\(domain)/\(item.identifier)"], timeout: 5.0)
-                success = (try? FileManager.default.removeItem(at: plist)) != nil
+                _ = await launchctl(["bootout", "\(userDomain)/\(item.identifier)"])
+                _ = await launchctl(["disable", "\(userDomain)/\(item.identifier)"])
+                do {
+                    try FileManager.default.removeItem(at: plist)
+                    success = true
+                } catch {
+                    loginItemsLog.error("Could not remove \(plist.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    success = false
+                }
             }
 
-            if success { self.refresh() }
-            
+            if success { refresh() }
             let msg = success ? "✅ \(item.displayName) removed" : "❌ Failed to remove \(item.displayName)"
             completion(success, msg)
         }
     }
 
     // MARK: — Helpers
+
     func revealInFinder(_ item: LoginItem) {
         if let url = item.plistURL {
             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -632,21 +602,26 @@ class LoginItemsManager: ObservableObject {
         }
     }
 
-    @MainActor
-    func exportItems() {
-        let text = items.map { "[\($0.isEnabled ? "ON" : "OFF")] \($0.displayName) (\($0.identifier)) - \($0.type.displayName)" }.joined(separator: "\n")
+    /// Plain-text export of `subset` (or every item).
+    func exportItems(_ subset: [LoginItem]? = nil) {
+        let source = subset ?? items
+        let text = source.map { "[\($0.isEnabled ? "ON" : "OFF")] \($0.displayName) (\($0.identifier)) - \($0.type.displayName)" }
+            .joined(separator: "\n")
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.nameFieldStringValue = "MacGuard_LoginItems.txt"
-        
+
         if panel.runModal() == .OK, let url = panel.url {
             try? text.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
-    @MainActor
     func exportItemsJSON() -> Data? {
-        let exportData = items.map { item in
+        exportItemsJSON(items: items)
+    }
+
+    func exportItemsJSON(items source: [LoginItem]) -> Data? {
+        let exportData = source.map { item in
             [
                 "identifier": item.identifier,
                 "type": item.type.rawValue,
@@ -654,59 +629,20 @@ class LoginItemsManager: ObservableObject {
                 "isEnabled": item.isEnabled,
                 "associatedApp": item.associatedApp?.path ?? "",
                 "plistPath": item.plistURL?.path ?? ""
-            ] as [String : Any]
+            ] as [String: Any]
         }
-        
+
         return try? JSONSerialization.data(withJSONObject: exportData, options: .prettyPrinted)
     }
 
-    @MainActor
     func showExportJSONPanel() {
         guard let data = exportItemsJSON() else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "MacGuard_LoginItems.json"
-        
+
         if panel.runModal() == .OK, let url = panel.url {
             try? data.write(to: url)
-        }
-    }
-
-    func disableAllNonApple(completion: @escaping (Int) -> Void) {
-        let nonAppleItems = items.filter { 
-            $0.isEnabled && 
-            !$0.developerName.lowercased().contains("apple") &&
-            !$0.identifier.lowercased().hasPrefix("com.apple.")
-        }
-        
-        guard !nonAppleItems.isEmpty else { 
-            DispatchQueue.main.async { completion(0) }
-            return
-        }
-        
-        Task {
-            var count = 0
-            await withTaskGroup(of: Bool.self) { group in
-                var active = 0
-                for item in nonAppleItems {
-                    if active >= 2 {
-                        if await group.next() == true { count += 1 }
-                        active -= 1
-                    }
-                    group.addTask {
-                        let res = await self.disable(item, refreshAfter: false)
-                        return res.success
-                    }
-                    active += 1
-                }
-                for await res in group {
-                    if res { count += 1 }
-                }
-            }
-            await MainActor.run { 
-                self.refresh()
-                completion(count) 
-            }
         }
     }
 

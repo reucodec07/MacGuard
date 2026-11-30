@@ -53,7 +53,11 @@ struct CleanupView: View {
         .confirmationDialog("Move to Trash?", isPresented: $showConfirm, titleVisibility: .visible) {
             Button("Move \(engine.stagedSizeLabel) to Trash", role: .destructive) {
                 engine.moveToTrash { count, freed, err in
-                    if let err { resultMessage = err; resultSuccess = false }
+                    if let err {
+                        // Partial failure: still tell the user what *did* get moved.
+                        let done = count > 0 ? "✅ Moved \(count) item(s) to Trash (\(DiskItem.formatSize(freed)) freed).\n\n" : ""
+                        resultMessage = done + err; resultSuccess = false
+                    }
                     else { resultMessage = "✅ Moved \(count) items to Trash (\(DiskItem.formatSize(freed)) freed)"; resultSuccess = true }
                 }
             }
@@ -69,7 +73,10 @@ struct CleanupView: View {
                 onConfirm: {
                     showPermanentConfirm = false
                     engine.permanentDelete { count, freed, err in
-                        if let err { resultMessage = err; resultSuccess = false }
+                        if let err {
+                            let done = count > 0 ? "🗑 Permanently deleted \(count) item(s) (\(DiskItem.formatSize(freed)) freed).\n\n" : ""
+                            resultMessage = done + err; resultSuccess = false
+                        }
                         else { resultMessage = "🗑 Permanently deleted \(count) items (\(DiskItem.formatSize(freed)) freed)"; resultSuccess = true }
                     }
                 },

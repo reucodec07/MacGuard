@@ -34,7 +34,7 @@ enum LoginItemFilter: String, CaseIterable {
 
 struct LoginItemsView: View {
     @State private var searchText = ""
-    @StateObject private var manager = LoginItemsManager()
+    @ObservedObject private var manager = LoginItemsManager.shared
     @State private var filter: LoginItemFilter = .all
     @State private var multiSelection = Set<LoginItem>()
     @State private var selectedItem: LoginItem? = nil
@@ -47,6 +47,12 @@ struct LoginItemsView: View {
     
     @State private var pendingToggle: LoginItem?
     @State private var pendingRemove: LoginItem?
+    @State private var pendingBulkDisable = false
+
+    /// The rows currently ticked in the list, resolved against live data.
+    private var selectedItems: [LoginItem] {
+        manager.items.filter { multiSelection.contains($0) }
+    }
 
     var filtered: [LoginItem] {
         let base: [LoginItem]
@@ -89,7 +95,9 @@ struct LoginItemsView: View {
                 InspectorPane(title: "Item Details", isPresented: $isInspectorPresented) {
                     Group {
                         if let item = selectedItem {
-                            LoginItemInspector(item: item)
+                            // Live copy: the inspector used to keep showing the state from when it was opened,
+                            // even after the item had been switched off in the list.
+                            LoginItemInspector(item: manager.items.first { $0.id == item.id } ?? item)
                         } else {
                             Color.clear
                         }
@@ -100,7 +108,55 @@ struct LoginItemsView: View {
             ToastView(message: toastMessage, style: toastStyle, isPresented: $showToast)
         }
         .onAppear {
-            if manager.items.isEmpty && !manager.isLoading { manager.refresh() }
+            if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
+        }
+        // Disable confirmation — previously `pendingToggle` was set but nothing ever presented it,
+        // so switching an item off silently did nothing.
+        .confirmationDialog(
+            "Disable this startup item?",
+            isPresented: Binding(get: { pendingToggle != nil }, set: { if !$0 { pendingToggle = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingToggle
+        ) { item in
+            Button("Disable \(item.displayName)", role: .destructive) {
+                manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text(item.type.requiresAdmin
+                 ? "\(item.displayName) runs as root. You will be asked for your administrator password."
+                 : "\(item.displayName) will no longer start automatically. You can turn it back on at any time.")
+        }
+        // Remove confirmation — likewise never presented before.
+        .confirmationDialog(
+            "Remove this startup item?",
+            isPresented: Binding(get: { pendingRemove != nil }, set: { if !$0 { pendingRemove = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingRemove
+        ) { item in
+            Button("Delete \(item.plistFileName)", role: .destructive) {
+                manager.remove(item) { ok, msg in showFeedback(msg, success: ok) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("This unloads \(item.displayName) and permanently deletes its launchd plist. \(item.type.requiresAdmin ? "Administrator password required." : "")")
+        }
+        .confirmationDialog(
+            "Disable \(multiSelection.count) selected items?",
+            isPresented: $pendingBulkDisable,
+            titleVisibility: .visible
+        ) {
+            Button("Disable Selected", role: .destructive) {
+                let targets = selectedItems
+                manager.disableMany(targets) { ok, bad in
+                    showFeedback(bad == 0 ? "Disabled \(ok) item(s)" : "Disabled \(ok), \(bad) could not be changed",
+                                 success: bad == 0)
+                    multiSelection.removeAll()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Root-level daemons in the selection are handled with a single password prompt.")
         }
     }
 
@@ -171,7 +227,9 @@ struct LoginItemsView: View {
                 selectedItem = item
                 isInspectorPresented = true
             } onToggle: {
-                if item.isEnabled { pendingToggle = item }
+                // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
+                // "are you sure?" dialog and go straight to the explanation / System Settings.
+                if item.isEnabled && item.plistURL != nil { pendingToggle = item }
                 else {
                     manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
                 }
@@ -189,14 +247,12 @@ struct LoginItemsView: View {
             Text("\(multiSelection.count) items selected")
                 .font(.system(size: 12, weight: .medium))
             Spacer()
-            Button("Disable Non-Apple") {
-                manager.disableAllNonApple { count in
-                    showFeedback("Disabled \(count) items", success: true)
-                }
+            Button("Disable Selected") {
+                pendingBulkDisable = true
             }
             .buttonStyle(.bordered)
             Button("Export Selected") {
-                manager.exportItems() // Simplified for now
+                manager.exportItems(selectedItems)
             }
             .buttonStyle(.bordered)
             Button("Clear Selection") {
@@ -212,8 +268,8 @@ struct LoginItemsView: View {
 
     private var fdaBanner: some View {
         BannerView(
-            title: "Full Disk Access Required",
-            subtitle: "Grant access to see background items from all users.",
+            title: "Limited login-item details",
+            subtitle: "macOS shares the full Background Task Management list only with Full Disk Access. MacGuard still lists everything in the launchd folders.",
             style: .warning,
             actionLabel: "Open Settings",
             action: {
@@ -331,28 +387,28 @@ struct LoginItemInspector: View {
         VStack(alignment: .leading, spacing: 20) {
             header
             
-            Section(header: Text("Details").font(.caption.bold())) {
-                VStack(alignment: .leading, spacing: 10) {
-                    InfoRow(label: "Identifier", value: item.identifier)
-                    InfoRow(label: "Type", value: item.type.displayName)
-                    InfoRow(label: "Scope", value: item.startupScope)
-                }
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Details").font(.caption.bold())
+                InfoRow(label: "Identifier", value: item.identifier)
+                InfoRow(label: "Type", value: item.type.displayName)
+                InfoRow(label: "Scope", value: item.startupScope)
             }
             
             if !item.developerName.isEmpty {
-                Section(header: Text("Developer").font(.caption.bold())) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        InfoRow(label: "Name", value: item.developerName)
-                        InfoRow(label: "Team ID", value: item.developerID)
-                    }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Developer").font(.caption.bold())
+                    InfoRow(label: "Name", value: item.developerName)
+                    InfoRow(label: "Team ID", value: item.developerID)
                 }
             }
             
             if let plist = item.plistURL {
-                Section(header: Text("Location").font(.caption.bold())) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Location").font(.caption.bold())
                     Text(plist.path)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
+                        .textSelection(.enabled)
                         .padding(8)
                         .background(Color.primary.opacity(0.05))
                         .cornerRadius(6)

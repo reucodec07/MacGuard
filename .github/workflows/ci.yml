@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build (debug)
+        run: swift build 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+
+      - name: Test
+        run: swift test 2>&1 | tee test.log; exit ${PIPESTATUS[0]}
+
+      - name: Build MacGuard.app (universal, ad-hoc signed)
+        run: UNIVERSAL=1 scripts/build_app.sh 2>&1 | tee app.log; exit ${PIPESTATUS[0]}
+
+      - name: Package app
+        run: ditto -c -k --keepParent build/MacGuard.app MacGuard-app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacGuard-app
+          path: MacGuard-app.zip
+
+  # Cheap, runs without macOS minutes: parsers, safety gates and the process runner are Foundation-only.
+  portable-logic:
+    runs-on: ubuntu-latest
+    container: swift:5.10-jammy
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable tests
+        run: scripts/portable_check.sh

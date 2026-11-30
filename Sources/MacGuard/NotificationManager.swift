@@ -1,22 +1,44 @@
 import Foundation
 import UserNotifications
 
+/// By default macOS does not show a banner while the posting app is frontmost — and MacGuard is
+/// frontmost whenever its window is open — so alerts silently vanished. This delegate opts in.
+private final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+}
+
 class NotificationManager: ObservableObject {
     static let shared = NotificationManager()
 
+    private let presenter = NotificationPresenter()
+
+    /// Notifications need a real app bundle (a bare `swift run` binary has no bundle identifier and
+    /// UNUserNotificationCenter would crash). `scripts/build_app.sh` produces one.
+    var isAvailable: Bool { Bundle.main.bundleIdentifier != nil }
+
     // Lazily resolved — never touched until app is fully launched
     private var center: UNUserNotificationCenter? {
-        // Crashes if called without a valid bundle identifier
-        guard Bundle.main.bundleIdentifier != nil else { return nil }
-        return UNUserNotificationCenter.current()
+        guard isAvailable else { return nil }
+        let c = UNUserNotificationCenter.current()
+        if c.delegate == nil { c.delegate = presenter }
+        return c
     }
 
     private var lastNotified: [String: Date] = [:]
-    private let cooldown: TimeInterval = 30.0
+    // Per process and kind. 30 s meant a browser sitting above the RAM threshold re-notified every
+    // half minute for as long as it ran.
+    private let cooldown: TimeInterval = 600.0
     private init() {}
 
     func requestPermission() {
-        guard let c = center else { return }
+        guard let c = center else {
+            DispatchQueue.main.async { SettingsManager.shared.notificationsEnabled = false }
+            return
+        }
         c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             DispatchQueue.main.async {
                 SettingsManager.shared.notificationsEnabled = granted
@@ -56,6 +78,11 @@ class NotificationManager: ObservableObject {
         guard let c = center else { return }
         if let last = lastNotified[id],
            Date().timeIntervalSince(last) < cooldown { return }
+        // Keys include the PID, so without pruning this dictionary grew for as long as the app ran.
+        if lastNotified.count > 200 {
+            let now = Date()
+            lastNotified = lastNotified.filter { now.timeIntervalSince($0.value) < cooldown }
+        }
         lastNotified[id] = Date()
         let content      = UNMutableNotificationContent()
         content.title    = title

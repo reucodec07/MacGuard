@@ -50,7 +50,25 @@ final class FakeSMServiceController: SMServiceControlling, @unchecked Sendable {
 
 @MainActor
 class LoginItemManager: ObservableObject {
-    static let shared = LoginItemManager(controller: RealSMServiceController(), urlOpener: RealURLOpener())
+    static let shared = LoginItemManager.makeShared()
+
+    private static func makeShared() -> LoginItemManager {
+        let manager = LoginItemManager(controller: RealSMServiceController(), urlOpener: RealURLOpener())
+        manager.observeAppActivation()
+        return manager
+    }
+
+    private var activationObserver: NSObjectProtocol?
+
+    /// The status used to go stale after the user approved MacGuard in System Settings: nothing
+    /// re-read it. Re-check whenever the app becomes active again.
+    private func observeAppActivation() {
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.checkStatus() }
+        }
+    }
 
     @Published private(set) var status: SMAppService.Status = .notRegistered {
         didSet {
@@ -167,6 +185,13 @@ class LoginItemManager: ObservableObject {
     }
 
     var statusHelp: String {
-        status == .requiresApproval ? "Approval required. Open Settings -> Login Items and enable MacGuard." : ""
+        switch status {
+        case .requiresApproval:
+            return "Approval required. Open System Settings ▸ General ▸ Login Items and allow MacGuard."
+        case .notFound:
+            return "macOS can only register MacGuard for launch at login when it runs as an app bundle. Build it with scripts/build_app.sh and launch MacGuard.app (ideally from /Applications)."
+        default:
+            return ""
+        }
     }
 }

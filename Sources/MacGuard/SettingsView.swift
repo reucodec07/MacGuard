@@ -37,6 +37,11 @@ struct SettingsView: View {
         }
         .background(Color(NSColor.windowBackgroundColor))
         .frame(minWidth: 500, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
+        // The Keychain is read lazily — only once the user can actually see / use the key.
+        .onAppear {
+            settings.loadAPIKeyIfNeeded()
+            loginItem.checkStatus()
+        }
     }
 
     private var autoKillSection: some View {
@@ -50,7 +55,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Automatically kill processes exceeding CPU threshold")
                         .font(.system(size: 13, weight: .medium))
-                    Text("MacGuard will send SIGTERM to any process that exceeds the threshold below.")
+                    Text("A process that stays above the threshold for 3 checks in a row is asked to quit (SIGTERM). Only if it keeps going is it force-killed. System and developer tools are never touched.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -86,6 +91,16 @@ struct SettingsView: View {
 
     private var notificationsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if !NotificationManager.shared.isAvailable {
+                BannerView(
+                    title: "Alerts need the packaged app",
+                    subtitle: "Run MacGuard.app (built with scripts/build_app.sh). A bare binary has no bundle ID, so macOS can't deliver notifications.",
+                    style: .info,
+                    actionLabel: nil,
+                    action: nil
+                )
+            }
+
             Toggle("Enable CPU and RAM alerts", isOn: Binding(
                 get: { settings.notificationsEnabled },
                 set: { enabled in
@@ -166,6 +181,13 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
             }
+
+            Toggle("Open the MacGuard window when it starts", isOn: $settings.openWindowAtLaunch)
+                .font(.system(size: 13, weight: .medium))
+            Text("Always skipped when MacGuard starts automatically at login — it just appears in the menu bar.")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 4)
         }
     }
 
@@ -178,6 +200,13 @@ struct SettingsView: View {
                 SecureField("sk-ant-...", text: $settings.anthropicApiKey)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
+
+                if let problem = settings.keychainMessage {
+                    Text(problem)
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             
             Toggle("Remember API Key", isOn: $settings.saveApiKey)
@@ -197,6 +226,14 @@ struct SettingsView: View {
                 }
             }
             
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "paperplane")
+                    .foregroundColor(.secondary)
+                Text("When you run Smart Cleanup with a key set, the paths and sizes of the items it flags (never file contents, and with your home folder shown as ~) are sent to Anthropic for review. Leave the key empty to keep everything on this Mac.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
             Link(destination: URL(string: "https://console.anthropic.com/")!) {
                 Label("Get API Key", systemImage: "arrow.up.right.square")
                     .font(.system(size: 12, weight: .bold))

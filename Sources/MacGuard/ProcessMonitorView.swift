@@ -1,96 +1,110 @@
 import SwiftUI
-
-// Column widths — all explicit, nothing uses minWidth/maxWidth near Dividers
-private enum Col {
-    static let pid:     CGFloat = 52
-    static let name:    CGFloat = 210
-    static let spark:   CGFloat = 90
-    static let cpu:     CGFloat = 68
-    static let ram:     CGFloat = 88
-    static let threads: CGFloat = 68
-    static let user:    CGFloat = 90
-    static let actions: CGFloat = 130
-    static let padH:    CGFloat = 16
-}
+import Combine
 
 struct ProcessMonitorView: View {
     @State private var searchText = ""
     @ObservedObject private var monitor = ProcessMonitor.shared
     @ObservedObject private var settings = SettingsManager.shared
     @State private var hoveredPID: Int32?
-    @State private var selectedProcess: AppProcess?
+    @State private var selectedPID: Int32?
     @State private var showInspector = false
+    @State private var toast: Toast?
 
-    var displayed: [AppProcess] {
-        let list = monitor.processes
-        guard !searchText.isEmpty else { return list }
-        let q = searchText.lowercased()
-        return list.filter {
+    /// With no search text: the top of the current sort. With a search: look through *every*
+    /// process (the old code only searched the 150 rows that happened to be on screen).
+    private var displayed: [AppProcess] {
+        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return Array(monitor.processes.prefix(20)) }
+        let hits = monitor.allProcesses.filter {
             $0.name.lowercased().contains(q) ||
             "\($0.pid)".contains(q) ||
             $0.user.lowercased().contains(q)
         }
+        return Array(hits.prefix(50))
     }
-
-    var totalCPU: Double { monitor.allProcesses.reduce(0) { $0 + $1.cpuPercent } }
-    var totalRAM: Double { monitor.allProcesses.reduce(0) { $0 + $1.memoryMB } }
 
     var body: some View {
         ZStack {
-            VStack(spacing: 0) {
-                toolbar
-                
-                ScrollView {
-                    VStack(spacing: 24) {
-                        systemHealthGauges
-                        
-                        processListSection
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    toolbar
+
+                    ScrollView {
+                        VStack(spacing: 24) {
+                            systemHealthGauges
+
+                            processListSection
+                        }
+                        .padding(24)
                     }
-                    .padding(24)
+                }
+
+                InspectorPane(title: "Process Details", isPresented: $showInspector) {
+                    inspectorContent
                 }
             }
-            .blur(radius: showInspector ? 2 : 0)
-            
-            InspectorPane(title: "Process Details", isPresented: $showInspector) {
-                Group {
-                    if let process = selectedProcess {
-                        ProcessInspector(
-                            process: process,
-                            cpuHistory: monitor.cpuTrend(for: process),
-                            ramHistory: monitor.ramTrend(for: process)
-                        )
-                    } else {
-                        Color.clear
-                    }
-                }
+
+            if let t = toast {
+                ToastView(toast: t) { toast = nil }
+                    .id(t.id)
             }
         }
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear {
-            monitor.setForeground()
-            if !monitor.isRunning { monitor.start() }
+            monitor.beginForeground("activity")
+            monitor.start()
         }
         .onDisappear {
-            monitor.setBackground()
+            monitor.endForeground("activity")
+        }
+        .onChange(of: settings.sortMode) { _ in monitor.refresh() }
+        .onReceive(monitor.$actionMessage.compactMap { $0 }) { message in
+            let failed = message.hasPrefix("Couldn") || message.contains("won't")
+            toast = failed ? .error(message) : .success(message)
+            monitor.actionMessage = nil
         }
     }
 
     // MARK: - Components
 
+    @ViewBuilder
+    private var inspectorContent: some View {
+        if let pid = selectedPID, let process = monitor.process(withPID: pid) {
+            ProcessInspector(
+                process: process,
+                cpuHistory: monitor.cpuTrend(for: process),
+                ramHistory: monitor.ramTrend(for: process)
+            )
+        } else if selectedPID != nil {
+            VStack(spacing: 10) {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 32))
+                    .foregroundColor(.secondary)
+                Text("This process has exited.")
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 40)
+        } else {
+            Color.clear
+        }
+    }
+
     private var toolbar: some View {
         HStack(spacing: 16) {
             Text("Activity Monitor")
                 .font(.system(size: 20, weight: .bold))
-            
+
             if monitor.isRunning {
                 Circle()
                     .fill(Color.green)
                     .frame(width: 8, height: 8)
                     .shadow(color: .green.opacity(0.5), radius: 3)
             }
-            
+
             Spacer()
-            
+
             Picker("Sort", selection: $settings.sortMode) {
                 ForEach(SortMode.allCases, id: \.self) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -99,11 +113,11 @@ struct ProcessMonitorView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 160)
-            
+
             TextField("Search Processes...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 200)
-            
+
             HStack(spacing: 8) {
                 Button {
                     monitor.isRunning ? monitor.stop() : monitor.start()
@@ -111,13 +125,15 @@ struct ProcessMonitorView: View {
                     Image(systemName: monitor.isRunning ? "pause.fill" : "play.fill")
                 }
                 .buttonStyle(.bordered)
-                
+                .help(monitor.isRunning ? "Pause live updates" : "Resume live updates")
+
                 Button {
                     monitor.refresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
+                .help("Refresh now")
             }
         }
         .padding(.horizontal, 24)
@@ -126,30 +142,31 @@ struct ProcessMonitorView: View {
     }
 
     private var systemHealthGauges: some View {
-        HStack(spacing: 20) {
+        let sys = monitor.system
+        return HStack(spacing: 20) {
             GaugeCard(
                 title: "System CPU",
-                value: totalCPU,
-                maxValue: 800, // 8 cores
-                unit: "%",
+                progress: sys.cpuPercent / 100.0,
+                valueText: String(format: "%.0f", sys.cpuPercent),
+                unit: "% of \(sys.coreCount) cores",
                 color: .blue,
-                history: monitor.allProcesses.prefix(1).first.map { monitor.cpuTrend(for: $0) } ?? []
+                history: monitor.systemCPUHistory
             )
-            
+
             GaugeCard(
-                title: "Memory Pressure",
-                value: totalRAM / 1024,
-                maxValue: 16, // Assume 16GB
-                unit: "GB",
+                title: "Memory Used",
+                progress: sys.memoryFraction,
+                valueText: String(format: "%.1f", sys.memoryUsedGB),
+                unit: String(format: "of %.0f GB", sys.memoryTotalGB),
                 color: .purple,
-                history: monitor.allProcesses.prefix(1).first.map { monitor.ramTrend(for: $0) } ?? []
+                history: monitor.systemMemoryHistory
             )
-            
+
             GaugeCard(
                 title: "Processes",
-                value: Double(monitor.allProcesses.count),
-                maxValue: 500,
-                unit: "",
+                progress: min(1.0, Double(monitor.allProcesses.count) / 800.0),
+                valueText: "\(monitor.allProcesses.count)",
+                unit: "running",
                 color: .teal,
                 history: []
             )
@@ -157,70 +174,81 @@ struct ProcessMonitorView: View {
     }
 
     private var processListSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Top Processes")
+        let rows = displayed
+        return VStack(alignment: .leading, spacing: 16) {
+            Text(searchText.isEmpty ? "Top Processes" : "Matching Processes")
                 .font(.headline)
                 .foregroundColor(.secondary)
-            
-            VStack(spacing: 0) {
-                ForEach(displayed.prefix(20)) { process in
-                    ProcessMonitorRow(
-                        process: process,
-                        cpuHistory: monitor.cpuTrend(for: process),
-                        ramHistory: monitor.ramTrend(for: process),
-                        isHovered: hoveredPID == process.pid,
-                        onSelect: {
-                            selectedProcess = process
-                            showInspector = true
+
+            if let problem = monitor.pollError, monitor.allProcesses.isEmpty {
+                BannerView(title: "Can't read the process list", subtitle: problem,
+                           style: .critical, actionLabel: "Retry", action: { monitor.refresh() })
+            } else if rows.isEmpty {
+                Text(monitor.allProcesses.isEmpty ? "Collecting process data…" : "No processes match your search.")
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(rows) { process in
+                        ProcessMonitorRow(
+                            process: process,
+                            cpuHistory: monitor.cpuTrend(for: process),
+                            ramHistory: monitor.ramTrend(for: process),
+                            isHovered: hoveredPID == process.pid,
+                            onSelect: {
+                                selectedPID = process.pid
+                                withAnimation { showInspector = true }
+                            }
+                        )
+                        .onHover { hovered in
+                            hoveredPID = hovered ? process.pid : nil
                         }
-                    )
-                    .onHover { hovered in
-                        hoveredPID = hovered ? process.pid : nil
-                    }
-                    
-                    if process.id != displayed.prefix(20).last?.id {
-                        Divider().padding(.leading, 48)
+
+                        if process.id != rows.last?.id {
+                            Divider().padding(.leading, 48)
+                        }
                     }
                 }
+                .background(.regularMaterial)
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                )
             }
-            .animation(.default, value: monitor.processes)
-            .background(.regularMaterial)
-            .cornerRadius(12)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
-            )
         }
     }
 }
 
 private struct GaugeCard: View {
     let title: String
-    let value: Double
-    let maxValue: Double
+    let progress: Double      // 0…1
+    let valueText: String
     let unit: String
     let color: Color
     let history: [Double]
-    
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.secondary)
-            
+
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(String(format: "%.1f", value))
+                Text(valueText)
                     .font(.system(size: 24, weight: .bold, design: .monospaced))
                 Text(unit)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
-            
-            ProgressView(value: min(value, maxValue), total: maxValue)
+
+            ProgressView(value: min(1.0, max(0.0, progress)), total: 1.0)
                 .tint(color)
                 .scaleEffect(x: 1, y: 0.5, anchor: .center)
-            
-            if !history.isEmpty {
+
+            if history.count >= 2 {
                 SparklineView(data: history, color: color, lineWidth: 1, showFill: false)
                     .frame(height: 20)
                     .opacity(0.4)

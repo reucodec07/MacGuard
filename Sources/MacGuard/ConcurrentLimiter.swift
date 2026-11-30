@@ -36,9 +36,9 @@ actor ConcurrentLimiter {
 
     func execute<T>(operation: () async -> T) async -> T {
         await wait()
-        defer {
-            Task { await self.signal() }
-        }
+        // We are still on the actor here, so release the slot directly (the previous `Task { await
+        // self.signal() }` just added a pointless hop during which the slot looked occupied).
+        defer { signal() }
         return await operation()
     }
 }

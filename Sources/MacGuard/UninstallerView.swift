@@ -2,9 +2,10 @@ import SwiftUI
 
 struct UninstallerView: View {
     @State private var searchText = ""
-    @StateObject private var uninstaller = AppUninstaller()
+    // Shared: the selected app and its scan survive switching tabs.
+    @ObservedObject private var uninstaller = AppUninstaller.shared
     @State private var showConfirm       = false
-    @State private var selectedID: UUID?
+    @State private var selectedID: String?
     @State private var resultMessage     = ""
     @State private var showResult        = false
     @State private var resultSuccess     = true
@@ -47,6 +48,7 @@ struct UninstallerView: View {
                 .listStyle(.bordered)
                 .onChange(of: selectedID) { id in
                     guard let id = id,
+                          uninstaller.selectedApp?.id != id,            // re-selecting the shown app: no rescan
                           let app = filteredApps.first(where: { $0.id == id })
                     else { return }
                     uninstaller.selectedApp = app
@@ -63,7 +65,10 @@ struct UninstallerView: View {
             }
             .frame(minWidth: 520)
         }
-        .onAppear { uninstaller.scanApps() }
+        .onAppear {
+            selectedID = uninstaller.selectedApp?.id
+            if uninstaller.installedApps.isEmpty { uninstaller.scanApps() }
+        }
         .alert(resultSuccess ? "Uninstall Complete" : "Uninstall Issue",
                isPresented: $showResult) {
             Button("OK", role: .cancel) {}
@@ -121,6 +126,20 @@ struct UninstallerView: View {
                 .background(Color.green.opacity(0.08))
                 .cornerRadius(8)
                 .padding(.horizontal)
+            }
+
+            // ── Pre-flight issues (blockers, running app, snapshots…) ─────
+            // These were computed before but never shown anywhere.
+            if !uninstaller.isFindingFiles {
+                ForEach(Array(uninstaller.preflightIssues.enumerated()), id: \.offset) { _, issue in
+                    BannerView(
+                        title: issue.title,
+                        subtitle: issue.detail,
+                        style: issue.severity == .blocker ? .critical : (issue.severity == .warning ? .warning : .info),
+                        actionLabel: nil,
+                        action: nil)
+                    .padding(.horizontal)
+                }
             }
 
             // ── Warning banners ───────────────────────────
@@ -189,6 +208,12 @@ struct UninstallerView: View {
                 Spacer()
                 if uninstaller.isFindingFiles { ProgressView().scaleEffect(0.8) }
                 else {
+                    if !uninstaller.relatedFiles.isEmpty {
+                        Button("All") { uninstaller.includeAll() }
+                            .buttonStyle(.borderless).controlSize(.small)
+                        Button("None") { uninstaller.excludeAll() }
+                            .buttonStyle(.borderless).controlSize(.small)
+                    }
                     Button("↻ Rescan") { uninstaller.findRelatedFiles(for: app) }
                         .buttonStyle(.bordered).controlSize(.small)
                 }
@@ -222,6 +247,14 @@ struct UninstallerView: View {
             } else {
                 List(uninstaller.relatedFiles) { file in
                     HStack(spacing: 10) {
+                        // Tick = delete it. Weak (name-only) matches start unticked so nothing is removed on a guess.
+                        Toggle("", isOn: Binding(
+                            get: { uninstaller.isIncluded(file) },
+                            set: { uninstaller.setIncluded(file, $0) }))
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+                            .disabled(!file.canBeDeleted)
+
                         // File type icon
                         Image(systemName: file.isDirectory ? "folder.fill" : "doc.fill")
                             .foregroundColor(
@@ -242,6 +275,9 @@ struct UninstallerView: View {
                                 } else if file.requiresAdmin {
                                     badge("ADMIN", .orange)
                                 }
+                                if file.strength == .namePrefix {
+                                    badge("WEAK MATCH", .gray)
+                                }
                             }
                             Text(file.url.deletingLastPathComponent().path)
                                 .font(.caption).foregroundColor(.secondary).lineLimit(1)
@@ -257,7 +293,7 @@ struct UninstallerView: View {
                             .frame(width: 70, alignment: .trailing)
                     }
                     .padding(.vertical, 2)
-                    .opacity(file.isSIPProtected ? 0.5 : 1.0)
+                    .opacity(file.isSIPProtected || !uninstaller.isIncluded(file) ? 0.5 : 1.0)
                 }
                 .listStyle(.bordered)
                 .padding(.horizontal)
@@ -278,31 +314,37 @@ struct UninstallerView: View {
                 }
                 Spacer()
                 Button(role: .destructive) { showConfirm = true } label: {
-                    Label("Uninstall \(app.name)", systemImage: "trash.fill")
-                        .padding(.horizontal, 8)
+                    if uninstaller.isUninstalling {
+                        HStack(spacing: 6) {
+                            ProgressView().scaleEffect(0.6)
+                            Text("Uninstalling…")
+                        }.padding(.horizontal, 8)
+                    } else {
+                        Label("Uninstall \(app.name)", systemImage: "trash.fill")
+                            .padding(.horizontal, 8)
+                    }
                 }
                 .buttonStyle(.borderedProminent).tint(.red)
-                .disabled(uninstaller.isFindingFiles)
+                .disabled(uninstaller.isFindingFiles || uninstaller.isUninstalling || uninstaller.hasBlocker)
                 .confirmationDialog(
                     "Completely uninstall \(app.name)?",
                     isPresented: $showConfirm, titleVisibility: .visible
                 ) {
                     Button("Uninstall", role: .destructive) {
-                        AdminSession.shared.warmUp { granted in
-                            guard granted else { return }
-                            uninstaller.uninstall(app: app) { success, message in
-                                resultSuccess = success
-                                resultMessage = message
-                                showResult    = true
-                                if success { selectedID = nil }
-                            }
+                        // No up-front password prompt any more: administrator rights are requested
+                        // (once) only if some of the ticked items genuinely cannot be deleted without them.
+                        uninstaller.uninstall(app: app) { success, message in
+                            resultSuccess = success
+                            resultMessage = message
+                            showResult    = true
+                            if success { selectedID = nil }
                         }
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     // ViewBuilder only accepts View expressions — compute string inline
                     Text([
-                        "Deletes \(app.name) and \(uninstaller.relatedFiles.filter { $0.canBeDeleted }.count) leftover file(s) (\(uninstaller.totalSizeToFree(for: app))). Cannot be undone.",
+                        "Deletes \(app.name) and \(uninstaller.includedFiles.count) ticked leftover file(s) (\(uninstaller.totalSizeToFree(for: app))). Cannot be undone.",
                         uninstaller.launchSvcCount() > 0 ? "⚙️ \(uninstaller.launchSvcCount()) background service(s) will be stopped first." : nil,
                         uninstaller.adminFileCount() > 0 ? "🔐 Admin password required for \(uninstaller.adminFileCount()) system file(s)." : nil,
                         uninstaller.sipFileCount()   > 0 ? "🛡 \(uninstaller.sipFileCount()) SIP-protected file(s) will be skipped — cannot be deleted by any app." : nil,
