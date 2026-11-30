@@ -84,7 +84,6 @@ struct StartupImpactView: View {
                     .padding(24)
                 }
             }
-            .blur(radius: showInspector ? 2 : 0)
             
             InspectorPane(title: "Impact Analysis", isPresented: $showInspector) {
                 Group {
@@ -134,6 +133,7 @@ struct StartupImpactView: View {
             .buttonStyle(.bordered)
             .disabled(manager.isLoading)
             .help("Rescan startup items")
+            .accessibilityLabel("Rescan startup items")
             
             TextField("Search Startup Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
@@ -234,7 +234,7 @@ struct StartupImpactView: View {
                                 .fill(scored.score.level.color.opacity(0.1))
                                 .frame(width: 44, height: 44)
                             if let appURL = scored.item.associatedApp {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                                Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                                     .resizable().scaledToFit()
                                     .frame(width: 32, height: 32).cornerRadius(6)
                             } else {
@@ -374,7 +374,7 @@ struct ScoreRow: View {
                         .fill(scored.score.level.color.opacity(0.08))
                         .frame(width: 42, height: 42)
                     if let appURL = scored.item.associatedApp {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                        Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                             .resizable().scaledToFit()
                             .frame(width: 32, height: 32).cornerRadius(6)
                     } else {
@@ -434,6 +434,9 @@ struct ScoreRow: View {
             .contentShape(Rectangle())
             .onTapGesture { onExpand() }
             .onHover { hovered = $0 }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(isExpanded ? "Collapses the details" : "Shows the score breakdown and actions")
             .background(hovered ? Color.primary.opacity(0.04) : Color.clear)
 
             // Expanded detail

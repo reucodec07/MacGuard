@@ -217,7 +217,7 @@ class CleanupEngine: ObservableObject {
     // two-step "type DELETE" confirmation in the UI.
     func permanentDelete(completion: @escaping (Int, Int64, String?) -> Void) {
         let eligible = permanentDeleteEligible
-        guard !eligible.isEmpty else { return }
+        guard !eligible.isEmpty, !isDeleting else { return }     // one deletion at a time
         isDeleting = true
         let home = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -261,7 +261,7 @@ class CleanupEngine: ObservableObject {
     // MARK: — Execute: move to Trash (never permanent delete)
 
     func moveToTrash(completion: @escaping (Int, Int64, String?) -> Void) {
-        guard !staged.isEmpty else { return }
+        guard !staged.isEmpty, !isDeleting else { return }       // one deletion at a time
         isDeleting   = true
         deleteResult = nil
 

@@ -54,7 +54,6 @@ struct DiskAnalyzerView: View {
                     .padding(24)
                 }
             }
-            .blur(radius: showInspector ? 2 : 0)
             
             InspectorPane(title: "Disk Item Details", isPresented: $showInspector) {
                 Group {
@@ -203,11 +202,16 @@ struct DiskAnalyzerView: View {
 
     private func volumeVaultHero(for url: URL) -> some View {
         let attrs   = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
-        let total   = attrs?[.systemSize]     as? Int64 ?? 1
-        let free    = attrs?[.systemFreeSize] as? Int64 ?? 0
+        let totalOpt = (attrs?[.systemSize]     as? NSNumber)?.int64Value
+        let freeOpt  = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+        // If the volume can't be queried (unmounted, no permission) say so instead of drawing a "100% used,
+        // 0 B available" gauge that looks like a real, alarming reading.
+        let volumeKnown = (totalOpt ?? 0) > 0 && freeOpt != nil
+        let total   = max(1, totalOpt ?? 1)
+        let free    = min(max(0, freeOpt ?? 0), total)
         let used    = total - free
-        let pctUsed = Double(used) / Double(max(1, total))
-        let pctThis = analyzer.totalSize > 0 ? Double(analyzer.totalSize) / Double(max(1, total)) : 0.0
+        let pctUsed = volumeKnown ? min(1, max(0, Double(used) / Double(total))) : 0.0
+        let pctThis = (volumeKnown && analyzer.totalSize > 0) ? min(1, Double(analyzer.totalSize) / Double(total)) : 0.0
 
         return VStack(spacing: 20) {
             HStack(spacing: 32) {
@@ -225,7 +229,7 @@ struct DiskAnalyzerView: View {
                         .shadow(color: .teal.opacity(0.3), radius: 5)
                     
                     VStack(spacing: 2) {
-                        Text("\(Int(pctUsed * 100))%")
+                        Text(volumeKnown ? "\(Int(pctUsed * 100))%" : "—")
                             .font(.system(size: 28, weight: .bold, design: .rounded))
                         Text("TOTAL USED")
                             .font(.system(size: 9, weight: .bold))
@@ -246,7 +250,7 @@ struct DiskAnalyzerView: View {
                     
                     HStack(spacing: 20) {
                         VaultStat(label: "FOLDER SIZE", value: DiskItem.formatSize(analyzer.totalSize), color: .teal)
-                        VaultStat(label: "AVAILABLE", value: DiskItem.formatSize(free), color: .blue)
+                        VaultStat(label: "AVAILABLE", value: volumeKnown ? DiskItem.formatSize(free) : "—", color: .blue)
                     }
                 }
                 
@@ -439,9 +443,19 @@ struct DiskAnalyzerView: View {
                     return item.name.lowercased().contains(searchText.lowercased())
                 }
                 
+                if displayed.isEmpty {
+                    Text(searchText.isEmpty ? "Nothing in this folder." : "No items match “\(searchText)”.")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(24)
+                }
+
                 ForEach(displayed.prefix(50)) { item in
                     DiskItemRow(item: item, total: analyzer.totalSize)
                         .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
                         // The double-click must be declared first, or the single-click swallows it.
                         .onTapGesture(count: 2) {
                             if item.isDir && !item.isPackage && !item.isPending { analyzer.drillDown(into: item) }
@@ -456,6 +470,16 @@ struct DiskAnalyzerView: View {
                     if item.id != displayed.prefix(50).last?.id {
                         Divider().padding(.leading, 56)
                     }
+                }
+
+                // The list stops at 50 rows — say so, otherwise big folders look like they have 50 items.
+                if displayed.count > 50 {
+                    Divider()
+                    Text("Showing the largest 50 of \(displayed.count) items. Use the filter to find others.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(10)
                 }
             }
             .background(.regularMaterial)
@@ -853,6 +877,7 @@ struct BreadcrumbBar: View {
                 }
                 .buttonStyle(.plain)
                 .help("Go up one level")
+                .accessibilityLabel("Go up one level")
             }
 
             // Pill container for the path
@@ -878,6 +903,7 @@ struct BreadcrumbBar: View {
                     }
                     .buttonStyle(.plain)
                     .help("Jump to parent folder")
+                    .accessibilityLabel("Jump to parent folder")
 
                     SeparatorChevron()
                 }

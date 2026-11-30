@@ -42,6 +42,13 @@ struct CleanupView: View {
         }
         .frame(minWidth: 800, minHeight: 600)
         .background(Color(NSColor.windowBackgroundColor))
+        // After the last item of the selected category is removed its tab disappears; without this the list
+        // would be left empty with no tab selected and no explanation.
+        .onChange(of: engine.suggestions.count) { _ in
+            if let cat = selectedCategory, !engine.suggestions.contains(where: { $0.category == cat }) {
+                selectedCategory = nil
+            }
+        }
         .alert(resultSuccess ? "Done" : "Error", isPresented: Binding(get: { resultMessage != nil }, set: { if !$0 { resultMessage = nil } })) {
             Button("OK") {
                 resultMessage = nil
@@ -261,6 +268,7 @@ struct CleanupView: View {
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .controlSize(.large)
+                    .disabled(engine.isDeleting)
                 }
             }
             

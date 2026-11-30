@@ -367,7 +367,7 @@ struct LoginItemRow: View {
                     .fill(item.type.color.opacity(0.1))
                     .frame(width: 40, height: 40)
                 if let appURL = item.associatedApp {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                    Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                         .resizable().scaledToFit().frame(width: 30, height: 30)
                 } else {
                     Image(systemName: item.type.icon).foregroundColor(item.type.color)
@@ -386,15 +386,16 @@ struct LoginItemRow: View {
             
             Spacer()
             
-            if hovered {
-                Button(action: onSelect) {
-                    Image(systemName: "info.circle")
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Show details")
-                .accessibilityLabel("Show details for \(item.displayName)")
+            // Always in the view tree (just invisible until hover) so keyboard and VoiceOver users can reach it —
+            // a button that only exists while the mouse is over the row is unreachable for them.
+            Button(action: onSelect) {
+                Image(systemName: "info.circle")
+                    .foregroundColor(.secondary)
             }
+            .buttonStyle(.plain)
+            .opacity(hovered ? 1 : 0)
+            .help("Show details")
+            .accessibilityLabel("Show details for \(item.displayName)")
             
             Toggle("", isOn: Binding(get: { item.isEnabled }, set: { _ in onToggle() }))
                 .toggleStyle(.switch).controlSize(.small)
@@ -471,7 +472,7 @@ struct LoginItemInspector: View {
                     .fill(item.type.color.opacity(0.1))
                     .frame(width: 56, height: 56)
                 if let appURL = item.associatedApp {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                    Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                         .resizable().scaledToFit().frame(width: 40, height: 40)
                 } else {
                     Image(systemName: item.type.icon).font(.system(size: 24)).foregroundColor(item.type.color)

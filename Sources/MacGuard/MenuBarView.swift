@@ -108,6 +108,7 @@ struct MenuBarView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .help("Sort the list")
+                .accessibilityLabel("Sort processes")
             }
             
             VStack(spacing: 8) {
@@ -196,13 +197,21 @@ struct ProcessRow: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.primary.opacity(0.05))
-                    .frame(width: 28, height: 28)
-                Text(String(proc.name.prefix(1)).uppercased())
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.secondary)
+                if let icon = AppIconCache.icon(forProcessPath: proc.path) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 24)
+                } else {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.primary.opacity(0.05))
+                        .frame(width: 28, height: 28)
+                    Text(String(proc.name.prefix(1)).uppercased())
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.secondary)
+                }
             }
+            .frame(width: 28, height: 28)
             
             VStack(alignment: .leading, spacing: 2) {
                 Text(proc.name)
@@ -225,6 +234,7 @@ struct ProcessRow: View {
                 }
                 .buttonStyle(.plain)
                 .help("Quit \(proc.name)")
+                .accessibilityLabel("Quit \(proc.name)")
             } else {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(String(format: "%.1f%%", proc.cpuPercent))
@@ -238,6 +248,19 @@ struct ProcessRow: View {
         .padding(8)
         .background(isHovered ? Color.primary.opacity(0.05) : Color.clear)
         .cornerRadius(8)
+        // The Quit button above only shows on hover, so give keyboard / VoiceOver / right-click users a way in too.
+        .contextMenu {
+            if proc.isOwnedByCurrentUser {
+                Button("Quit \(proc.name)") { ProcessMonitor.shared.quitProcess(proc) }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(proc.name), \(String(format: "%.1f", proc.cpuPercent)) percent CPU, \(Int(proc.memoryMB)) megabytes")
+        .accessibilityActions {
+            if proc.isOwnedByCurrentUser {
+                Button("Quit \(proc.name)") { ProcessMonitor.shared.quitProcess(proc) }
+            }
+        }
     }
 }
 

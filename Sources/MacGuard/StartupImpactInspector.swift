@@ -15,7 +15,7 @@ struct StartupImpactInspector: View {
                             .fill(scored.score.level.color.opacity(0.1))
                             .frame(width: 56, height: 56)
                         if let appURL = scored.item.associatedApp {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                            Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                                 .resizable().scaledToFit()
                                 .frame(width: 40, height: 40).cornerRadius(8)
                         } else {
