@@ -65,6 +65,15 @@ struct UninstallerView: View {
                     .tag(app.id)
                 }
                 .listStyle(.bordered)
+                // Picking another app mid-uninstall would swap the scan results out from under the removal.
+                .disabled(uninstaller.isUninstalling)
+                .overlay {
+                    if filteredApps.isEmpty && !uninstaller.isScanning {
+                        Text(searchText.isEmpty ? "No apps found." : "No apps match “\(searchText)”.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                }
                 .onChange(of: selectedID) { id in
                     guard let id = id,
                           uninstaller.selectedApp?.id != id,            // re-selecting the shown app: no rescan
@@ -231,6 +240,7 @@ struct UninstallerView: View {
                     }
                     Button("↻ Rescan") { uninstaller.findRelatedFiles(for: app) }
                         .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(uninstaller.isUninstalling)
                 }
             }
             .padding(.horizontal)
@@ -309,6 +319,17 @@ struct UninstallerView: View {
                     }
                     .padding(.vertical, 2)
                     .opacity(file.isSIPProtected || !uninstaller.isIncluded(file) ? 0.5 : 1.0)
+                    // This list is what gets permanently deleted — let people check what each entry really is.
+                    .help(file.url.path)
+                    .contextMenu {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([file.url])
+                        }
+                        Button("Copy Path") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(file.url.path, forType: .string)
+                        }
+                    }
                 }
                 .listStyle(.bordered)
                 .frame(minHeight: 160)

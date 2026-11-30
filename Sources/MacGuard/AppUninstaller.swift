@@ -576,6 +576,7 @@ class AppUninstaller: ObservableObject {
     // MARK: — Deep scan
 
     func findRelatedFiles(for app: AppBundle) {
+        guard !isUninstalling else { return }       // never swap the file list out from under a running removal
         isFindingFiles       = true
         relatedFiles         = []
         excluded             = []
@@ -724,10 +725,13 @@ class AppUninstaller: ObservableObject {
 
             if appGone {
                 self.installedApps.removeAll { $0.id == app.id }
-                self.relatedFiles  = []
-                self.excluded      = []
-                self.selectedApp   = nil
-                self.statusMessage = ""
+                // Only clear the detail pane if it still shows this app — the user may have moved on.
+                if self.selectedApp?.id == app.id {
+                    self.relatedFiles  = []
+                    self.excluded      = []
+                    self.selectedApp   = nil
+                    self.statusMessage = ""
+                }
             }
 
             let names = failures.map { URL(fileURLWithPath: $0).lastPathComponent }
