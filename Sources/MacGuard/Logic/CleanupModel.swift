@@ -20,6 +20,9 @@ enum CleanupCategory: String, CaseIterable {
     case largeMedia  = "Large Media"
     case appData     = "App Data"
     case userFile    = "User File"
+    case developer   = "Developer"
+    case cookies     = "Cookies"
+    case backup      = "Backups"
     case unknown     = "Other"
 }
 

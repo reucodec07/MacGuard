@@ -62,10 +62,10 @@ struct CleanupView: View {
                 engine.moveToTrash { count, freed, err in
                     if let err {
                         // Partial failure: still tell the user what *did* get moved.
-                        let done = count > 0 ? "✅ Moved \(count) item(s) to Trash (\(DiskItem.formatSize(freed)) freed).\n\n" : ""
+                        let done = count > 0 ? "✅ Moved \(count) item(s) to Trash (\(DiskItem.formatSize(freed)) — empty the Trash to free the space).\n\n" : ""
                         resultMessage = done + err; resultSuccess = false
                     }
-                    else { resultMessage = "✅ Moved \(count) items to Trash (\(DiskItem.formatSize(freed)) freed)"; resultSuccess = true }
+                    else { resultMessage = "✅ Moved \(count) items to Trash (\(DiskItem.formatSize(freed))).\n\nThe space is freed once you empty the Trash."; resultSuccess = true }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -96,6 +96,7 @@ struct CleanupView: View {
         VStack(spacing: 0) {
             if engine.isAIEnhancing { aiBanner }
             if let summary = engine.aiSummary { aiSummaryBanner(summary) }
+            if let notice = engine.scanNotice { scanNoticeBanner(notice) }
             
             HStack(spacing: 0) {
                 // Suggestions Panel
@@ -298,6 +299,22 @@ struct CleanupView: View {
         .background(Color.purple.opacity(0.05))
     }
 
+    private func scanNoticeBanner(_ notice: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "info.circle.fill")
+                .foregroundColor(.blue)
+                .font(.system(size: 14))
+            Text(notice)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .background(Color.blue.opacity(0.05))
+    }
+
     private func aiSummaryBanner(_ summary: String) -> some View {
         let isError = summary.hasPrefix("⚠️")
         return HStack(spacing: 12) {
@@ -337,8 +354,15 @@ struct CleanupView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 64))
                 .foregroundColor(.teal.opacity(0.2))
-            Text("Folder is clean!")
+            Text("Nothing to clean up")
                 .font(.system(size: 20, weight: .bold))
+            if let notice = engine.scanNotice {
+                Text(notice)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+            }
             Button("Done") { onDone() }
                 .buttonStyle(.borderedProminent)
                 .tint(.teal)
@@ -355,6 +379,9 @@ struct CleanupView: View {
         case .largeMedia: return .purple
         case .appData:    return .red
         case .userFile:   return .indigo
+        case .developer:  return .mint
+        case .cookies:    return .brown
+        case .backup:     return .pink
         case .unknown:    return .secondary
         }
     }

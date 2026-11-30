@@ -125,20 +125,20 @@ struct DiskAnalyzerView: View {
                     .controlSize(.small)
             }
             
-            if !analyzer.isScanning && !analyzer.items.isEmpty {
+            if !analyzer.isScanning {
+                // Works without scanning a folder first: it also looks in the usual places for caches, logs,
+                // cookies, build products and old installers. With a scan on screen it classifies that too.
                 Button {
-                    cleanupEngine.analyse(
-                        rootURL:  analyzer.rootURL ?? FileManager.default.homeDirectoryForCurrentUser,
-                        allItems: analyzer.items,
-                        apiKey:   SettingsManager.shared.apiKeyForUse()
-                    )
-                    showCleanup = true
+                    startCleanup()
                 } label: {
-                    Label("Smart Cleanup", systemImage: "wand.and.sparkles")
+                    Label(analyzer.items.isEmpty ? "Clean Junk" : "Smart Cleanup", systemImage: "wand.and.sparkles")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(.teal)
+                .help(analyzer.items.isEmpty
+                      ? "Find caches, logs, cookies, build products and old installers to remove"
+                      : "Review this folder's contents plus the usual junk places")
             }
 
             Button {
@@ -155,6 +155,15 @@ struct DiskAnalyzerView: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
         .background(.regularMaterial)
+    }
+
+    private func startCleanup() {
+        cleanupEngine.analyse(
+            rootURL:  analyzer.rootURL ?? FileManager.default.homeDirectoryForCurrentUser,
+            allItems: analyzer.items,
+            apiKey:   SettingsManager.shared.apiKeyForUse()
+        )
+        showCleanup = true
     }
 
     private var locationMenu: some View {
@@ -334,6 +343,15 @@ struct DiskAnalyzerView: View {
             .buttonStyle(.borderedProminent)
             .tint(.teal)
             .controlSize(.large)
+
+            Button {
+                startCleanup()
+            } label: {
+                Label("Find junk files — caches, cookies, logs…", systemImage: "wand.and.sparkles")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .help("Looks in the usual places; nothing is removed until you confirm")
 
             // The quick scans used to hide behind an unlabelled "…" button in the toolbar.
             VStack(spacing: 8) {

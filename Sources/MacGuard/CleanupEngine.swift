@@ -14,6 +14,8 @@ class CleanupEngine: ObservableObject {
     @Published var isAnalysing    = false
     @Published var isAIEnhancing  = false   // second phase — AI review in progress
     @Published var aiSummary:     String?   // Haiku's one-line overview
+    /// Notes about the scan itself (apps that must be quit, missing Full Disk Access).
+    @Published var scanNotice:    String?
     @Published var isDeleting     = false
     @Published var deleteResult:  String?
     /// True once something was actually removed since the last analysis (the disk view then rescans).
@@ -34,6 +36,7 @@ class CleanupEngine: ObservableObject {
         itemsRemoved  = false
         isAIEnhancing = false
         aiSummary     = nil
+        scanNotice    = nil
         suggestions   = []
         staged        = []
 
@@ -42,8 +45,10 @@ class CleanupEngine: ObservableObject {
 
         // @MainActor: this class is not actor-isolated, and every @Published write below must be on main.
         Task { @MainActor [weak self] in
-            let sorted = await CleanupEngine.scanForSuggestions(allItems: allItems, runningBundleIDs: running)
+            let outcome = await CleanupEngine.scan(allItems: allItems, runningBundleIDs: running)
+            let sorted = outcome.items
             guard let self = self, generation == self.analysisGeneration else { return }
+            self.scanNotice = outcome.notices.isEmpty ? nil : outcome.notices.joined(separator: "\n")
 
             // Phase 1 complete — show results immediately
             self.suggestions = sorted
@@ -88,25 +93,46 @@ class CleanupEngine: ObservableObject {
 
     private static func makeItem(url: URL, size: Int64, category: CleanupCategory,
                                              safety: SafetyLevel, reason: String,
-                                             running: Set<String>) -> CleanupItem {
+                                             running: Set<String>, displayName: String? = nil) -> CleanupItem {
         let path = url.path
         let name = url.lastPathComponent.lowercased()
         let accessed = lastAccessedDays(url)
-        let containerRunning = path.contains("/Containers/") && running.contains(name)
+        // Caches and containers are named after the app's bundle id: a running app is using them right now.
+        let runningLower = Set(running.map { $0.lowercased() })
+        let containerRunning = (path.contains("/Containers/") || path.contains("/Library/Caches/")) && runningLower.contains(name)
         let confidence = CleanupRules.confidence(
             path: path, lowerName: name, ext: url.pathExtension.lowercased(),
             category: category, safety: safety, lastAccessedDays: accessed,
             containerIsRunning: containerRunning)
-        return CleanupItem(url: url, name: url.lastPathComponent, size: size, category: category,
+        return CleanupItem(url: url, name: displayName ?? url.lastPathComponent, size: size, category: category,
                            safety: safety, reason: reason, confidence: confidence, lastAccessedDays: accessed)
+    }
+
+    struct ScanOutcome {
+        var items: [CleanupItem]
+        /// Things the user should know about the scan itself ("quit Chrome to include its cookies").
+        var notices: [String]
     }
 
     static func scanForSuggestions(allItems: [DiskItem], runningBundleIDs: Set<String>,
                                    includeKnownJunkLocations: Bool = true) async -> [CleanupItem] {
+        await scan(allItems: allItems, runningBundleIDs: runningBundleIDs,
+                   includeKnownJunkLocations: includeKnownJunkLocations).items
+    }
+
+    private static func daysSinceModified(_ path: String) -> Int? {
+        guard let date = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        else { return nil }
+        return max(0, Calendar.current.dateComponents([.day], from: date, to: Date()).day ?? 0)
+    }
+
+    static func scan(allItems: [DiskItem], runningBundleIDs: Set<String>,
+                     includeKnownJunkLocations: Bool = true) async -> ScanOutcome {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var found: [CleanupItem] = []
         var seen = Set<String>()
+        var notices: [String] = []
 
         // 1. Classify what the disk scan already found
         for item in allItems where !item.isPending && item.size > 0 {
@@ -120,50 +146,65 @@ class CleanupEngine: ObservableObject {
             seen.insert(path)
         }
 
-        // 2. Targeted scan of well-known junk locations
-        let junkScans: [(String, CleanupCategory, SafetyLevel, String)] = [
-            ("\(home)/Library/Caches",                              .cache,   .safe,
-             "App caches — regenerated automatically on next launch"),
-            ("\(home)/Library/Logs",                                .log,     .safe,
-             "Application logs — safe to clear, apps recreate them"),
-            ("/Library/Logs",                                       .log,     .safe,
-             "System logs — safe to clear"),
-            ("\(home)/Library/Application Support/CrashReporter",   .log,     .safe,
-             "Crash reports — no longer needed"),
-            // Containers hold app *documents and settings*, not just caches — never "safe".
-            ("\(home)/Library/Containers",                          .appData, .review,
-             "App container — holds the app's own data and settings"),
-        ]
+        // 2. The junk catalog: caches, logs, cookies, build products, old installers … (no folder scan needed)
+        if includeKnownJunkLocations {
+            let runningLower = Set(runningBundleIDs.map { $0.lowercased() })
+            var blockedApps: [String] = []
+            var pending: [(JunkCandidate, URL)] = []
 
-        for (dirPath, category, safety, reason) in junkScans where includeKnownJunkLocations {
-            guard let children = try? fm.contentsOfDirectory(atPath: dirPath) else { continue }
-            let urls = children
-                .map { URL(fileURLWithPath: dirPath).appendingPathComponent($0) }
-                .filter { !seen.contains($0.path) && UninstallSafety.isSafeDeletionTarget($0.path, home: home) }
+            for target in JunkCatalog.targets(home: home) {
+                let candidates = JunkCatalog.candidates(
+                    for: target, home: home,
+                    list: { try? fm.contentsOfDirectory(atPath: $0) },
+                    exists: { FileProbe.lstatInfo($0).exists },
+                    isDirectory: { FileProbe.isRealDirectory($0) },
+                    ageDays: { daysSinceModified($0) })
+                guard !candidates.isEmpty else { continue }
+
+                // An app that is running has its cache / cookie database open: leave those alone and say why.
+                if target.appBundleIDs.contains(where: { runningLower.contains($0.lowercased()) }) {
+                    if let name = target.appName, !blockedApps.contains(name) { blockedApps.append(name) }
+                    continue
+                }
+                for c in candidates where !seen.contains(c.path) { pending.append((c, URL(fileURLWithPath: c.path))) }
+            }
 
             // Size in bounded parallel batches (ProcessRunner also caps concurrent `du`s).
             var index = 0
-            while index < urls.count {
-                let batch = Array(urls[index..<min(index + 8, urls.count)])
+            while index < pending.count {
+                let batch = Array(pending[index..<min(index + 8, pending.count)])
                 index += 8
-                let sized = await withTaskGroup(of: (URL, Int64).self, returning: [(URL, Int64)].self) { group in
-                    for url in batch { group.addTask { (url, await FileProbe.size(of: url.path)) } }
-                    var out: [(URL, Int64)] = []
+                let sized = await withTaskGroup(of: (Int, Int64).self, returning: [(Int, Int64)].self) { group in
+                    for (offset, entry) in batch.enumerated() {
+                        group.addTask { (offset, await FileProbe.size(of: entry.1.path)) }
+                    }
+                    var out: [(Int, Int64)] = []
                     for await entry in group { out.append(entry) }
                     return out
                 }
-                for (url, size) in sized where size > 1_048_576 {
-                    found.append(makeItem(url: url, size: size, category: category, safety: safety,
-                                          reason: reason, running: runningBundleIDs))
-                    seen.insert(url.path)
+                for (offset, size) in sized {
+                    let (candidate, url) = batch[offset]
+                    guard size >= candidate.target.minSize, size > 0, !seen.contains(candidate.path) else { continue }
+                    found.append(makeItem(url: url, size: size, category: candidate.target.category,
+                                          safety: candidate.safety, reason: candidate.reason,
+                                          running: runningBundleIDs, displayName: candidate.title))
+                    seen.insert(candidate.path)
                 }
+            }
+
+            if !blockedApps.isEmpty {
+                notices.append("Quit \(blockedApps.joined(separator: ", ")) to include \(blockedApps.count == 1 ? "its" : "their") cache and cookie files — they are in use right now.")
+            }
+            if FileProbe.hasFullDiskAccess() == false {
+                notices.append("Full Disk Access is off, so macOS hides Safari's cookies, Mail downloads and some app data. Turn it on in System Settings ▸ Privacy & Security to include them.")
             }
         }
 
-        return found.sorted {
+        let sorted = found.sorted {
             if $0.safety != $1.safety { return $0.safety < $1.safety }
             return $0.size > $1.size
         }
+        return ScanOutcome(items: sorted, notices: notices)
     }
 
     // MARK: — Staging

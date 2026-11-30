@@ -147,6 +147,23 @@ Two-pass folder scanner with live results.
 ### 🧹 Smart Cleanup (AI-powered)
 Two-phase cleanup engine: rule-based classification + optional Claude Haiku review.
 
+**Junk locations (no folder scan needed — the Disk tab's "Clean Junk" button):**
+A data-driven catalog (`Logic/JunkCatalog.swift`) looks in the usual places and offers each entry separately:
+
+| What | Where | Pre-ticked? |
+|---|---|---|
+| App caches | `~/Library/Caches/*` | ✅ yes (system-service caches `com.apple.*` / CloudKit: no) |
+| Logs, crash reports | `~/Library/Logs`, `…/CrashReporter` | ✅ yes |
+| Xcode build products, simulator caches | `~/Library/Developer/…` | ✅ yes |
+| npm cache; Slack / VS Code / Discord caches | `~/.npm/_cacache`, `…/Application Support/<app>/Cache` | ✅ yes (only while that app is closed) |
+| **Cookies** — Safari, Chrome, Brave, Edge, Vivaldi, Chromium, Firefox (per profile) | browser data folders | ❌ never — clearing them signs you out of every site; skipped while the browser is open |
+| Gradle / Cargo / `~/.cache`, iOS DeviceSupport, saved window state, Mail downloads | various | ❌ no (review first) |
+| Old installers (`.dmg/.pkg/.iso` in Downloads, >30 days) | `~/Downloads` | ❌ no |
+| Xcode archives, iPhone/iPad backups | `~/Library/…` | ❌ no — may be the only copy |
+
+Only ticked items are touched, items go to the Trash (nothing is permanent unless you separately confirm it), and every
+path passes the same deletion gate as the uninstaller. Items of an app that is running are skipped, with a note.
+
 **Phase 1 — Rule engine (instant):**
 
 Classifies items by path convention, extension, size, and last-accessed date:
