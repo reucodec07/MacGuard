@@ -245,15 +245,8 @@ enum LeftoverScanner {
         }
 
         // Nested results (a folder *and* files inside it) double-count and double-delete: keep outermost.
-        let paths = Set(state.found.map { $0.url.path })
-        let outermost = state.found.filter { file in
-            var parent = (file.url.path as NSString).deletingLastPathComponent
-            while parent.count > 1 {
-                if paths.contains(parent) { return false }
-                parent = (parent as NSString).deletingLastPathComponent
-            }
-            return true
-        }
+        let keep = Set(LeftoverPaths.keepOutermost(state.found.map { $0.url.path }))
+        let outermost = state.found.filter { keep.contains($0.url.path) }
         result.files = outermost.sorted {
             if $0.isSIPProtected != $1.isSIPProtected { return !$0.isSIPProtected }
             return $0.size > $1.size
@@ -272,7 +265,7 @@ enum LeftoverScanner {
         let isSIP = LeftoverPaths.isSIPProtected(path)
         guard info.exists,
               !state.seen.contains(path),
-              path != app.realPath.path, !path.hasPrefix(app.realPath.path + "/"),   // inside the bundle ("Foo.app", not "Foo.application")
+              !LeftoverPaths.isInside(path, of: app.realPath.path),        // the bundle itself / anything inside it
               url.pathExtension != "app",                       // another install of an app is not a leftover
               isSIP || UninstallSafety.isSafeDeletionTarget(path, home: home) else { return }
 

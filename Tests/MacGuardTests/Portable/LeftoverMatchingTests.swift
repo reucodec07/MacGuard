@@ -87,6 +87,47 @@ final class LeftoverMatchingTests: XCTestCase {
         XCTAssertEqual(PkgReceipt.absolutePath(root: "/", relative: "usr/local/bin/foo"), "/usr/local/bin/foo")
     }
 
+    // MARK: path containment / nesting
+
+    func testIsInsideRespectsComponentBoundariesAndCase() {
+        XCTAssertTrue(LeftoverPaths.isInside("/Applications/Foo.app", of: "/Applications/Foo.app"))
+        XCTAssertTrue(LeftoverPaths.isInside("/Applications/Foo.app/Contents/MacOS/Foo", of: "/Applications/Foo.app"))
+        XCTAssertTrue(LeftoverPaths.isInside("/applications//FOO.APP/Contents", of: "/Applications/Foo.app/"))
+        XCTAssertFalse(LeftoverPaths.isInside("/Applications/Foo.application", of: "/Applications/Foo.app"),
+                       "a sibling that merely shares a prefix is not inside")
+        XCTAssertFalse(LeftoverPaths.isInside("/Applications/Foo.app2/x", of: "/Applications/Foo.app"))
+        XCTAssertFalse(LeftoverPaths.isInside("/Applications", of: "/Applications/Foo.app"))
+        XCTAssertTrue(LeftoverPaths.isInside("/anything", of: "/"))
+    }
+
+    func testKeepOutermostRemovesNestedDuplicatesOnly() {
+        let kept = LeftoverPaths.keepOutermost([
+            "/u/Library/Caches/com.foo",
+            "/u/Library/Caches/com.foo/sub/blob",         // inside the first
+            "/u/Library/Caches/com.foobar",               // sibling sharing a prefix — must stay
+            "/u/Library/Preferences/com.foo.plist",
+            "/U/LIBRARY/caches/COM.FOO/other",            // same folder, different spelling/case
+        ])
+        XCTAssertEqual(kept, ["/u/Library/Caches/com.foo", "/u/Library/Caches/com.foobar", "/u/Library/Preferences/com.foo.plist"])
+        XCTAssertEqual(LeftoverPaths.keepOutermost([]), [])
+        XCTAssertEqual(LeftoverPaths.keepOutermost(["/a/b"]), ["/a/b"])
+    }
+
+    func testKeepOutermostIsStableUnderRandomNesting() {
+        var rng = SeededRNG(seed: 11)
+        let dirs = ["/x/a", "/x/a/b", "/x/a/b/c", "/x/ab", "/x/ab/c", "/y/a", "/x"]
+        for _ in 0..<500 {
+            let sample = (0..<(1 + rng.int(7))).map { _ in rng.pick(dirs) }
+            let kept = LeftoverPaths.keepOutermost(sample)
+            for p in kept {   // nothing kept may lie inside another kept path
+                for q in kept where q != p { XCTAssertFalse(LeftoverPaths.isInside(p, of: q), "\(p) inside \(q) in \(sample)") }
+            }
+            for p in sample { // and everything dropped lies inside something kept
+                if !kept.contains(p) { XCTAssertTrue(kept.contains { LeftoverPaths.isInside(p, of: $0) }, "\(p) dropped without a parent in \(kept)") }
+            }
+        }
+    }
+
     // MARK: path classification
 
     func testSIPAndHomeClassification() {

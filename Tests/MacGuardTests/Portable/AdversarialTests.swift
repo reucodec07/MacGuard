@@ -66,6 +66,16 @@ final class DeletionGateAdversarialTests: XCTestCase {
         XCTAssertFalse(LeftoverPaths.isSIPProtected("/Users/alex/System/Library"))
     }
 
+    func testIrreplaceablePersonalDataStoresAreNeverTargets() {
+        for p in ["/Users/alex/Pictures/Photos Library.photoslibrary", "/users/alex/pictures/photos library.PHOTOSLIBRARY/",
+                  "/Users/alex/Library/Messages", "/Users/alex/Library/Mail", "/Users/alex/Library/Calendars",
+                  "/Users/alex/Music/Music", "/Users/alex/Library/Keychains"] {
+            XCTAssertFalse(UninstallSafety.isSafeDeletionTarget(p, home: "/Users/alex"), p)
+        }
+        // …but what is *inside* an ordinary Library folder is still fair game for a leftover
+        XCTAssertTrue(UninstallSafety.isSafeDeletionTarget("/Users/alex/Library/Messages-extra-cache/x", home: "/Users/alex"))
+    }
+
     func testSIPAndSystemPathsRefusedInEverySpelling() {
         for p in ["/System/Library/CoreServices", "//System//Library", "/usr/bin/ls", "/usr//bin/ls",
                   "/bin/sh", "/sbin/launchd", "/usr/lib/libSystem.dylib", "/Library/SystemExtensions/x"] {

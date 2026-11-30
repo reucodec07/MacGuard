@@ -66,7 +66,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
-        window.center()
+        // Remember where the user put the window; centre only the first time.
+        if !window.setFrameUsingName("MacGuardMainWindow") { window.center() }
+        window.setFrameAutosaveName("MacGuardMainWindow")
         window.title = "MacGuard"
         window.contentView = NSHostingView(rootView: ContentView())
         window.isReleasedWhenClosed = false

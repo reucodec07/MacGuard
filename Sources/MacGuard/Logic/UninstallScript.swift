@@ -29,6 +29,10 @@ enum UninstallSafety {
         "Library/Saved Application State", "Library/WebKit", "Library/HTTPStorages",
         "Library/Application Scripts", "Library/Cookies", "Library/Fonts", "Library/Services",
         "Library/Mobile Documents", "Library/Keychains", "Library/Mail", "Library/Safari",
+        // Irreplaceable personal data stores — never a "cleanup" or "leftover" target as a whole.
+        "Library/Messages", "Library/Calendars", "Library/Reminders", "Library/Photos", "Library/Accounts",
+        "Library/Metadata", "Library/Biome", "Library/IdentityServices",
+        "Pictures/Photos Library.photoslibrary", "Music/Music", "Music/iTunes", "Movies/TV",
         "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Applications",
     ]
 

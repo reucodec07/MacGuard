@@ -29,7 +29,9 @@ class NotificationManager: ObservableObject {
     }
 
     private var lastNotified: [String: Date] = [:]
-    private let cooldown: TimeInterval = 30.0
+    // Per process and kind. 30 s meant a browser sitting above the RAM threshold re-notified every
+    // half minute for as long as it ran.
+    private let cooldown: TimeInterval = 600.0
     private init() {}
 
     func requestPermission() {

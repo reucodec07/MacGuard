@@ -150,6 +150,29 @@ enum LeftoverPaths {
         return path.hasPrefix(h)
     }
 
+    /// True if `path` is `base` itself or lives inside it — on a path-component boundary, so
+    /// `/Applications/Foo.application` is NOT inside `/Applications/Foo.app`. Spelling- and
+    /// case-independent, like the deletion gate (macOS volumes are case-insensitive by default).
+    static func isInside(_ path: String, of base: String) -> Bool {
+        let p = UninstallSafety.canonicalForm(path)
+        let b = UninstallSafety.canonicalForm(base)
+        return p == b || p.hasPrefix(b == "/" ? "/" : b + "/")
+    }
+
+    /// Drops every path that lies inside another path of the set: a folder *and* the files in it would
+    /// otherwise be listed (and size-counted) twice, and deleted twice.
+    static func keepOutermost(_ paths: [String]) -> [String] {
+        let canonical = Set(paths.map { UninstallSafety.canonicalForm($0) })
+        return paths.filter { path in
+            var parent = (UninstallSafety.canonicalForm(path) as NSString).deletingLastPathComponent
+            while parent.count > 1 {
+                if canonical.contains(parent) { return false }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+            return true
+        }
+    }
+
     /// Launchd label for a plist path (prefers the file name — the Label key is checked by the caller).
     static func serviceLabel(forPlistPath path: String) -> String {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension
