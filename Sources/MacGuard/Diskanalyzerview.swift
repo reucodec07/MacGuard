@@ -47,7 +47,9 @@ struct DiskAnalyzerView: View {
                             }
                         } else if analyzer.isScanning {
                             scanningState
-                        } else {
+                        } else if analyzer.rootURL != nil {
+                            // (With no folder chosen the welcome hero above is the whole screen; the empty
+                            // tray used to be stacked underneath it saying "Choose a folder" a second time.)
                             emptyState
                         }
                     }
@@ -504,7 +506,7 @@ struct DiskAnalyzerView: View {
             Image(systemName: "tray")
                 .font(.system(size: 64))
                 .foregroundColor(.secondary.opacity(0.1))
-            Text(analyzer.rootURL == nil ? "Choose a folder to begin" : "No content found")
+            Text(emptyTitle)
                 .font(.headline)
                 .foregroundColor(.secondary)
             if analyzer.rootURL != nil && !analyzer.progress.isEmpty {
@@ -520,8 +522,19 @@ struct DiskAnalyzerView: View {
                 }
                 .buttonStyle(.bordered)
             }
+            if analyzer.progress == "Cancelled" {
+                Button("Scan Again") { analyzer.rescan() }
+                    .buttonStyle(.bordered)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 400)
+    }
+
+    /// A cancelled scan or an unreadable folder used to be reported as "No content found".
+    private var emptyTitle: String {
+        if analyzer.progress == "Cancelled" { return "Scan cancelled" }
+        if analyzer.progress.hasPrefix("Cannot read") { return "Can't open this folder" }
+        return "This folder is empty"
     }
 }
 

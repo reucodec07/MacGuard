@@ -43,6 +43,13 @@ struct SettingsView: View {
         .onAppear {
             settings.loadAPIKeyIfNeeded()
             loginItem.checkStatus()
+            notifier.checkPermission()
+        }
+        // Coming back from System Settings (where notification permission or the login item may have been
+        // changed): re-read both, otherwise the switches keep showing the old state until the app restarts.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            notifier.checkPermission()
+            loginItem.checkStatus()
         }
     }
 

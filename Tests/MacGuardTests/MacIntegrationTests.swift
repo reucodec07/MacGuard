@@ -112,6 +112,15 @@ final class StartupScorerTests: XCTestCase {
         XCTAssertLessThanOrEqual(scorer.score(agent, live: hog).numeric, 100)
     }
 
+    func testRunningIdleItemNeverScoresBelowItsStaticScore() throws {
+        let scorer = StartupScorer()
+        let daemon = try item(type: .launchDaemon, plist: ["KeepAlive": true, "RunAtLoad": true, "Sockets": ["x": 1]])
+        let idle = AppProcess(pid: 97, name: "z", path: "/z", cpuPercent: 0, rawCPU: 0, memoryMB: 5,
+                              threads: 1, uid: 0, user: "root")
+        XCTAssertGreaterThanOrEqual(scorer.score(daemon, live: idle).numeric, scorer.heuristicScore(daemon).numeric,
+                                    "starting the process must not make the item look cheaper")
+    }
+
     func testIdentityIsStableAcrossScoringPasses() throws {
         let a = try item(type: .launchAgent, plist: [:])
         XCTAssertEqual(ScoredLoginItem(item: a, score: StartupScorer().heuristicScore(a)).id, a.identifier)
