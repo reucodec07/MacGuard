@@ -32,24 +32,36 @@ enum UninstallSafety {
         "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Applications",
     ]
 
+    /// Canonical, case-folded spelling used for every comparison: repeated slashes collapsed, no trailing
+    /// slash, lower-cased. macOS volumes are case-INsensitive by default, so `/library/caches`,
+    /// `/Library//Caches` and `/Library/Caches/` are all the same folder — comparing raw strings let
+    /// any of those spellings walk straight past the checks below.
+    static func canonicalForm(_ path: String) -> String {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        return "/" + parts.joined(separator: "/").lowercased()
+    }
+
+    private static let sharedDirsCanonical: Set<String> = Set(sharedDirs.map(canonicalForm))
+    private static let sharedHomeDirsCanonical: Set<String> =
+        Set(sharedHomeDirs.map { $0.lowercased() })
+
     static func isSafeDeletionTarget(_ path: String, home: String) -> Bool {
         guard path.hasPrefix("/"), !path.contains("\n"), !path.contains("\0") else { return false }
-        // Standardise only to *detect* tricks; the original string is what would be deleted.
         let components = path.split(separator: "/", omittingEmptySubsequences: true)
         if components.contains("..") || components.contains(".") { return false }
+        guard components.count >= 2 else { return false }
 
-        var normalized = path
-        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
-        if sharedDirs.contains(normalized) { return false }
-        if LeftoverPaths.isSIPProtected(normalized + "/") { return false }
+        let canonical = canonicalForm(path)
+        if sharedDirsCanonical.contains(canonical) { return false }
+        if LeftoverPaths.isSIPProtected(path) { return false }
 
-        let h = home.hasSuffix("/") && home.count > 1 ? String(home.dropLast()) : home
-        if normalized == h { return false }
-        if normalized.hasPrefix(h + "/") {
-            let relative = String(normalized.dropFirst(h.count + 1))
-            if sharedHomeDirs.contains(relative) { return false }
+        let homeCanonical = canonicalForm(home)
+        if canonical == homeCanonical { return false }
+        if canonical.hasPrefix(homeCanonical + "/") {
+            let relative = String(canonical.dropFirst(homeCanonical.count + 1))
+            if sharedHomeDirsCanonical.contains(relative) { return false }
         }
-        return components.count >= 2
+        return true
     }
 }
 

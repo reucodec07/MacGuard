@@ -272,7 +272,7 @@ enum LeftoverScanner {
         let isSIP = LeftoverPaths.isSIPProtected(path)
         guard info.exists,
               !state.seen.contains(path),
-              !path.hasPrefix(app.realPath.path),
+              path != app.realPath.path, !path.hasPrefix(app.realPath.path + "/"),   // inside the bundle ("Foo.app", not "Foo.application")
               url.pathExtension != "app",                       // another install of an app is not a leftover
               isSIP || UninstallSafety.isSafeDeletionTarget(path, home: home) else { return }
 
@@ -340,7 +340,7 @@ enum LeftoverScanner {
             for (_, val) in svcs {
                 if let svc = val as? NSDictionary,
                    let serviceName = svc["UserDefinedName"] as? String,
-                   serviceName.lowercased().contains(name) || serviceName.lowercased().contains(bid) {
+                   (name.count >= 4 && serviceName.lowercased().contains(name)) || serviceName.lowercased().contains(bid) {
                     warnings.append("🌐 VPN profile '\(serviceName)': System Settings → Network → remove manually, or:\nsudo networksetup -removenetworkservice '\(serviceName)'")
                 }
             }
@@ -505,7 +505,10 @@ class AppUninstaller: ObservableObject {
 
     // MARK: — Pre-flight checks
 
-    func runPreflightChecks(for app: AppBundle) async {
+    /// Computes (does not publish) the pre-flight issues. The caller publishes them only if the user has
+    /// not moved on to another app meanwhile — these checks run several slow commands, and assigning
+    /// the result unconditionally let app A's blocker overwrite app B's state.
+    func computePreflightIssues(for app: AppBundle) async -> [PreflightIssue] {
         var issues = [PreflightIssue]()
         let fm = FileManager.default
 
@@ -574,7 +577,7 @@ class AppUninstaller: ObservableObject {
                 detail: "Deleting one path frees nothing until all links are gone: \(names)"))
         }
 
-        preflightIssues = issues
+        return issues
     }
 
     // MARK: — Deep scan
@@ -605,7 +608,9 @@ class AppUninstaller: ObservableObject {
             self.foundPkgIDs          = result.pkgIDs
             self.isFindingFiles       = false
             self.updateStatusMessage(for: app)
-            await self.runPreflightChecks(for: app)
+            let issues = await self.computePreflightIssues(for: app)
+            guard gen == self.fileScanGeneration else { return }   // a newer scan owns the state now
+            self.preflightIssues = issues
         }
     }
 
@@ -672,28 +677,56 @@ class AppUninstaller: ObservableObject {
                 _ = await ProcessRunner.shared.run("/bin/launchctl", ["bootout", "gui/\(myUID)/\(label)"], timeout: 8)
             }
 
-            // 4. Delete everything the user can delete directly — no password prompt for those.
-            var paths = targets.map { $0.url.path }
-            paths.insert(appPath.path, at: 0)
-            let safePaths = paths.filter { UninstallSafety.isSafeDeletionTarget($0, home: home) }
-            var failures = await AppUninstaller.deleteDirectly(safePaths)
+            // 4. The app bundle FIRST. If it cannot be removed — even with administrator rights — stop here,
+            //    before touching the user's data: previously everything was deleted in one pass, so a
+            //    cancelled password prompt left a still-installed app stripped of its preferences,
+            //    caches and containers.
+            guard UninstallSafety.isSafeDeletionTarget(appPath.path, home: home) else {
+                self.isUninstalling = false
+                completion(false, "❌ MacGuard will not delete \(appPath.path) — it is not a safe target.")
+                return
+            }
+            let adminTargets = targets.filter { !$0.canDeleteWithoutAdmin }
+            var failures: [String] = []
+            var adminAlreadyRan = false
 
-            // 5. Only what could not be deleted needs administrator rights — one prompt for the lot.
-            if !failures.isEmpty {
-                let daemonLabels = targets
-                    .filter { $0.isLaunchService && failures.contains($0.url.path) && $0.url.path.contains("/LaunchDaemons/") }
-                    .map { AppUninstaller.serviceLabel(of: $0.url) }
-                let script = UninstallScript.adminScript(paths: failures, daemonLabels: daemonLabels, pkgIDs: pkgIDs)
-                let res = await ProcessRunner.shared.runAdminScript(script)
-                if res.success {
-                    failures = UninstallScript.parseFailures(res.output)
-                }   // else: password cancelled / auth failed → everything in `failures` stays failed
+            let appFailures = await AppUninstaller.deleteDirectly([appPath.path])
+            if !appFailures.isEmpty {
+                // Needs administrator rights: one prompt that also covers every other item that needs them.
+                adminAlreadyRan = true
+                failures = await AppUninstaller.runAdminDeletion(
+                    paths: [appPath.path] + adminTargets.map { $0.url.path },
+                    targets: targets, pkgIDs: pkgIDs, home: home)
+                if FileManager.default.fileExists(atPath: appPath.path) {
+                    self.isUninstalling = false
+                    completion(false,
+                        "❌ \(app.name).app could not be deleted (the administrator prompt was cancelled or refused).\n\n" +
+                        "Nothing else was removed, so \(app.name) is exactly as it was. Quit it if it is running and try again.")
+                    return
+                }
             }
 
-            // 6. Reset the user's privacy permissions for the app.
-            _ = await ProcessRunner.shared.run("/usr/bin/tccutil", ["reset", "All", app.bundleID], timeout: 10)
+            // 5. The user's own leftovers — no password prompt for these.
+            let directPaths = targets.filter { $0.canDeleteWithoutAdmin }.map { $0.url.path }
+                .filter { UninstallSafety.isSafeDeletionTarget($0, home: home) }
+            let directFailures = await AppUninstaller.deleteDirectly(directPaths)
+
+            // 6. Whatever still needs administrator rights (and was not handled by the prompt above).
+            var pendingAdmin = directFailures
+            if !adminAlreadyRan { pendingAdmin += adminTargets.map { $0.url.path } }
+            if !pendingAdmin.isEmpty {
+                let remaining = await AppUninstaller.runAdminDeletion(paths: pendingAdmin, targets: targets,
+                                                                     pkgIDs: adminAlreadyRan ? [] : pkgIDs, home: home)
+                failures = (adminAlreadyRan ? failures : []) + remaining
+            }
 
             let appGone = !FileManager.default.fileExists(atPath: appPath.path)
+
+            // 7. Reset the user's privacy permissions — only for an app that is really gone (resetting them
+            //    for one that is still installed would silently revoke its Camera/Mic/Disk access).
+            if appGone {
+                _ = await ProcessRunner.shared.run("/usr/bin/tccutil", ["reset", "All", app.bundleID], timeout: 10)
+            }
             self.isUninstalling = false
 
             if appGone {
@@ -713,7 +746,7 @@ class AppUninstaller: ObservableObject {
             } else if !appGone {
                 completion(false,
                     "❌ \(app.name).app could not be deleted.\n\n" +
-                    "It may still be running, or the administrator prompt was cancelled. Quit it (or Force Kill it in Activity Monitor) and try again.")
+                    "It may still be running. Quit it (or Force Kill it in Activity Monitor) and try again.")
             } else {
                 let list = Array(Set(names)).sorted().prefix(6).joined(separator: "\n• ")
                 completion(false, "⚠️ \(app.name) removed but \(names.count) file(s) could not be deleted:\n\n• \(list)")
@@ -756,6 +789,20 @@ class AppUninstaller: ObservableObject {
         try? await Task.sleep(nanoseconds: 600_000_000)
         for p in mine where Darwin.kill(p.pid, 0) == 0 { _ = Darwin.kill(p.pid, SIGKILL) }
         try? await Task.sleep(nanoseconds: 200_000_000)
+    }
+
+    /// Runs the root deletion script for `paths` (each re-checked against the safety gate) and returns the
+    /// paths that are still present. A cancelled/refused prompt means *everything* stays failed.
+    nonisolated private static func runAdminDeletion(paths: [String], targets: [RelatedFile],
+                                                     pkgIDs: [String], home: String) async -> [String] {
+        let safe = paths.filter { UninstallSafety.isSafeDeletionTarget($0, home: home) }
+        guard !safe.isEmpty else { return [] }
+        let daemonLabels = targets
+            .filter { $0.isLaunchService && safe.contains($0.url.path) && $0.url.path.contains("/LaunchDaemons/") }
+            .map { serviceLabel(of: $0.url) }
+        let script = UninstallScript.adminScript(paths: safe, daemonLabels: daemonLabels, pkgIDs: pkgIDs)
+        let res = await ProcessRunner.shared.runAdminScript(script)
+        return res.success ? UninstallScript.parseFailures(res.output) : safe
     }
 
     /// Tries a plain delete; on failure strips immutable flags / ACLs / xattrs and tries once more.

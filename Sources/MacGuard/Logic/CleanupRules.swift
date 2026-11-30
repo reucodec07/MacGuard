@@ -25,19 +25,24 @@ enum CleanupRules {
                          sizeLabel: String, home: String) -> Classification? {
 
         // ── Cache paths ─────────────────────────────────────
+        // Generic "Cache"/"Caches" folders only count inside a Library — a folder the user happens to
+        // call "Cache" under Documents or Pictures is their data, not junk.
         let cachePaths = [
-            "/Library/Caches/", "/Caches/", "/Cache/",
+            "/Library/Caches/",
             "/tmp/", "/private/tmp/",
-            "/.gradle/caches/", "/.npm/", "/.yarn/cache", "/node_modules/",
+            "/.gradle/caches/", "/.npm/", "/.yarn/cache", "/node_modules/", "/.cache/",
         ]
-        if cachePaths.contains(where: { path.contains($0) })
+        let insideLibrary = path.contains("/Library/")
+        let genericCache = insideLibrary && (path.contains("/Caches/") || path.contains("/Cache/"))
+        if cachePaths.contains(where: { path.contains($0) }) || genericCache
             || name.hasSuffix(".cache") || name == ".ds_store" || name == "node_modules" {
             return Classification(category: .cache, safety: .safe,
                                   reason: "Cache — regenerated automatically on next app launch")
         }
 
         // ── Log files ────────────────────────────────────────
-        if path.contains("/Logs/") || ext == "log" || name.hasSuffix(".log") {
+        // Same scoping for "Logs": only inside a Library (or an actual .log file).
+        if (insideLibrary && path.contains("/Logs/")) || ext == "log" || name.hasSuffix(".log") {
             return Classification(category: .log, safety: .safe,
                                   reason: "Log file — apps recreate these automatically")
         }

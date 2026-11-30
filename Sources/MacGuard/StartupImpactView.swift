@@ -87,7 +87,9 @@ struct StartupImpactView: View {
             
             InspectorPane(title: "Impact Analysis", isPresented: $showInspector) {
                 Group {
-                    if let scored = selectedItem {
+                    if let picked = selectedItem {
+                        // Always show the latest score / live CPU for the selected item, not a snapshot.
+                        let scored = scorer.scoredItems.first { $0.id == picked.id } ?? picked
                         StartupImpactInspector(scored: scored) {
                             manager.toggle(scored.item) { ok, msg in
                                 toast = ok ? .success("Updated startup status") : .error(msg)

@@ -95,7 +95,9 @@ struct LoginItemsView: View {
                 InspectorPane(title: "Item Details", isPresented: $isInspectorPresented) {
                     Group {
                         if let item = selectedItem {
-                            LoginItemInspector(item: item)
+                            // Live copy: the inspector used to keep showing the state from when it was opened,
+                            // even after the item had been switched off in the list.
+                            LoginItemInspector(item: manager.items.first { $0.id == item.id } ?? item)
                         } else {
                             Color.clear
                         }

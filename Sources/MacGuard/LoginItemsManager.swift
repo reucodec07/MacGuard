@@ -271,11 +271,7 @@ class LoginItemsManager: ObservableObject {
         // 3. Directory scan (always — also fills in anything BTM could not show us)
         let supplemental = await scanPlistDirectories(loadedLabels: loadedLabels, systemCache: systemCache,
                                                       fallbackLimiter: limiter)
-        var known = Set(parsed.map { $0.identifier })
-        for item in supplemental where !known.contains(item.identifier) {
-            parsed.append(item)
-            known.insert(item.identifier)
-        }
+        parsed = dedupe(parsed + supplemental)
 
         // 3b. launchd's own enable/disable overrides are authoritative for plist-backed items — they are
         //     exactly what MacGuard's toggles change. (BTM tracks user approval and can lag behind.)
@@ -434,6 +430,27 @@ class LoginItemsManager: ObservableObject {
             }
         }
         return results
+    }
+
+    /// One row per identifier. `LoginItem.id` (and the Startup tab's `ScoredLoginItem.id`) *is* the
+    /// identifier, and SwiftUI misbehaves with duplicate ids in a List/ForEach. Duplicates are real: the
+    /// same label can appear in BTM for several users and again in the launchd folder scan. Keep the
+    /// most informative record (has a plist, then enabled, then has an app), preserving first-seen order.
+    nonisolated static func dedupe(_ items: [LoginItem]) -> [LoginItem] {
+        func richness(_ item: LoginItem) -> Int {
+            (item.plistURL != nil ? 4 : 0) + (item.isEnabled ? 2 : 0) + (item.associatedApp != nil ? 1 : 0)
+        }
+        var order: [String] = []
+        var best: [String: LoginItem] = [:]
+        for item in items {
+            if let existing = best[item.identifier] {
+                if richness(item) > richness(existing) { best[item.identifier] = item }
+            } else {
+                best[item.identifier] = item
+                order.append(item.identifier)
+            }
+        }
+        return order.compactMap { best[$0] }
     }
 
     // MARK: — Type derivation

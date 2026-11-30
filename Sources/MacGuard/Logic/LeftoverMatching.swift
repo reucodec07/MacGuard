@@ -138,8 +138,11 @@ enum LeftoverPaths {
         "/bin/", "/sbin/", "/Library/SystemExtensions/",
     ]
 
+    /// Spelling- and case-independent (`//System/Library`, `/system/library` are the same SIP folder).
     static func isSIPProtected(_ path: String) -> Bool {
-        sipRoots.contains { path.hasPrefix($0) }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        let canonical = "/" + parts.joined(separator: "/").lowercased() + "/"
+        return sipRoots.contains { canonical.hasPrefix($0.lowercased()) }
     }
 
     static func isUnder(_ path: String, home: String) -> Bool {

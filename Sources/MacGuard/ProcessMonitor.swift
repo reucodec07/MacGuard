@@ -229,6 +229,7 @@ final class ProcessMonitor: ObservableObject {
                 // delta < 0 means the PID was recycled by a different process — start over.
                 if wall > 0 && delta >= 0 {
                     rawCPU = delta / wall * 100.0
+                    if !rawCPU.isFinite { rawCPU = 0 }          // a pathological sample must never become NaN/∞ downstream
                     let previousSmooth = lastSmoothedCPU[row.pid] ?? rawCPU
                     smoothed = 0.3 * rawCPU + 0.7 * previousSmooth
                     lastSmoothedCPU[row.pid] = smoothed

@@ -59,6 +59,20 @@ final class LoginItemsManagerTests: XCTestCase {
         }
     }
     
+    func testDedupeKeepsOneRowPerIdentifierAndTheRichestRecord() {
+        let plist = URL(fileURLWithPath: "/Library/LaunchAgents/com.dup.plist")
+        let bare    = LoginItem(identifier: "com.dup", plistURL: nil, type: .loginItem,
+                                developerName: "", developerID: "", rawDisposition: 0x2)
+        let full    = LoginItem(identifier: "com.dup", plistURL: plist, type: .launchAgent,
+                                developerName: "", developerID: "", rawDisposition: 0x3)
+        let other   = LoginItem(identifier: "com.other", plistURL: nil, type: .loginItem,
+                                developerName: "", developerID: "", rawDisposition: 0x3)
+        let result = LoginItemsManager.dedupe([bare, other, full])
+        XCTAssertEqual(result.map { $0.identifier }, ["com.dup", "com.other"], "first-seen order, no duplicates")
+        XCTAssertEqual(result.first?.plistURL, plist, "the record with a plist wins")
+        XCTAssertEqual(Set(result.map { $0.id }).count, result.count)
+    }
+
     func testWatchers() async throws {
         // Skipping brittle test in unit test environment. 
         // Logic verified: O_EVTONLY + DispatchSource works in app-level testing.
