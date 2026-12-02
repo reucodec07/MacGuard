@@ -2,6 +2,7 @@ import SwiftUI
 
 struct StartupImpactInspector: View {
     let scored: ScoredLoginItem
+    /// Toggles the item (the caller's closure flips its current state, so this both disables and re-enables).
     let onDisable: () -> Void
     
     var body: some View {
@@ -14,7 +15,7 @@ struct StartupImpactInspector: View {
                             .fill(scored.score.level.color.opacity(0.1))
                             .frame(width: 56, height: 56)
                         if let appURL = scored.item.associatedApp {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                            Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                                 .resizable().scaledToFit()
                                 .frame(width: 40, height: 40).cornerRadius(8)
                         } else {
@@ -27,7 +28,7 @@ struct StartupImpactInspector: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(scored.item.displayName)
                             .font(.system(size: 18, weight: .bold))
-                        Text(scored.item.identifier)
+                        Text(scored.item.displayIdentifier)
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
@@ -115,7 +116,7 @@ struct StartupImpactInspector: View {
                 } else {
                     HStack {
                         Spacer()
-                        Label("Already disabled", systemImage: "checkmark.circle.fill")
+                        Label("Disabled at startup", systemImage: "checkmark.circle.fill")
                             .font(.headline)
                             .foregroundColor(.green)
                         Spacer()
@@ -123,6 +124,15 @@ struct StartupImpactInspector: View {
                     .padding()
                     .background(Color.green.opacity(0.1))
                     .cornerRadius(12)
+
+                    // There was no way back from here — the only way to undo a disable was to know to
+                    // switch to the Login Items tab.
+                    Button(action: onDisable) {
+                        Label("Enable at Startup", systemImage: "arrow.uturn.backward.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
             }
             .padding(24)

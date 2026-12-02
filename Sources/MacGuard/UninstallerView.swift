@@ -9,6 +9,18 @@ struct UninstallerView: View {
     @State private var resultMessage     = ""
     @State private var showResult        = false
     @State private var resultSuccess     = true
+    @FocusState private var searchFocused: Bool
+    @State private var showNotes = false
+
+    private var blockerIssues: [PreflightIssue] { uninstaller.preflightIssues.filter { $0.severity == .blocker } }
+    private var otherIssues:   [PreflightIssue] { uninstaller.preflightIssues.filter { $0.severity != .blocker } }
+    private var noteCount: Int {
+        otherIssues.count
+            + (uninstaller.launchSvcCount() > 0 ? 1 : 0)
+            + (uninstaller.adminFileCount() > 0 ? 1 : 0)
+            + (uninstaller.sipFileCount() > 0 ? 1 : 0)
+            + uninstaller.advisoryWarnings.count
+    }
 
     var filteredApps: [AppBundle] {
         searchText.isEmpty ? uninstaller.installedApps :
@@ -31,21 +43,40 @@ struct UninstallerView: View {
                 
                 TextField("Search Apps...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
-                if !uninstaller.statusMessage.isEmpty && !uninstaller.isScanning {
-                    Text(uninstaller.statusMessage)
+                    .focused($searchFocused)
+                if !uninstaller.listStatus.isEmpty && !uninstaller.isScanning {
+                    Text(searchText.isEmpty
+                         ? uninstaller.listStatus
+                         : "\(filteredApps.count) of \(uninstaller.installedApps.count) apps")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 List(filteredApps, id: \.id, selection: $selectedID) { app in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(app.name).fontWeight(.medium)
-                        Text(app.bundleID).font(.caption).foregroundColor(.secondary)
-                        Text(RelatedFile.formatSize(app.appSize))
-                            .font(.caption2).foregroundColor(.secondary)
+                    HStack(spacing: 10) {
+                        Image(nsImage: AppIconCache.icon(forFile: app.path.path))
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 32, height: 32)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(app.name).fontWeight(.medium).lineLimit(1)
+                            Text(app.bundleID).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            Text(app.appSize > 0 ? RelatedFile.formatSize(app.appSize)
+                                 : (uninstaller.isSizingApps ? "Calculating size…" : "Size unknown"))
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
                     }
                     .padding(.vertical, 3)
                     .tag(app.id)
                 }
                 .listStyle(.bordered)
+                // Picking another app mid-uninstall would swap the scan results out from under the removal.
+                .disabled(uninstaller.isUninstalling)
+                .overlay {
+                    if filteredApps.isEmpty && !uninstaller.isScanning {
+                        Text(searchText.isEmpty ? "No apps found." : "No apps match “\(searchText)”.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                }
                 .onChange(of: selectedID) { id in
                     guard let id = id,
                           uninstaller.selectedApp?.id != id,            // re-selecting the shown app: no rescan
@@ -60,18 +91,41 @@ struct UninstallerView: View {
 
             // ── Right: Detail ────────────────────────────────
             VStack(alignment: .leading, spacing: 0) {
+                if uninstaller.lacksFullDiskAccess {
+                    // Without it macOS hides other apps' containers/data from the scan and refuses some deletions.
+                    BannerView(
+                        title: "Full Disk Access is off",
+                        subtitle: "MacGuard may miss data inside other apps' containers, and macOS can refuse to delete some of it. Allow MacGuard in Privacy & Security ▸ Full Disk Access, then reopen it.",
+                        style: .warning,
+                        actionLabel: "Open Settings",
+                        action: { AppUninstaller.openPrivacySettings(.fullDiskAccess) })
+                        .padding([.horizontal, .top])
+                }
                 if let app = uninstaller.selectedApp { detailView(for: app) }
                 else { emptyState }
             }
-            .frame(minWidth: 520)
+            .frame(minWidth: 480)
         }
         .onAppear {
             selectedID = uninstaller.selectedApp?.id
+            uninstaller.refreshPrivacyStatus()
             if uninstaller.installedApps.isEmpty { uninstaller.scanApps() }
         }
+        // The selection can be cleared by the model (app uninstalled / vanished after a rescan): keep the list in step.
+        .onChange(of: uninstaller.selectedApp?.id) { id in
+            if selectedID != id { selectedID = id }
+        }
+        // Back from System Settings after granting access: re-check, so the banner goes away.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            uninstaller.refreshPrivacyStatus()
+        }
+        .sectionShortcuts(searchFocus: $searchFocused) { uninstaller.scanApps() }
         .alert(resultSuccess ? "Uninstall Complete" : "Uninstall Issue",
                isPresented: $showResult) {
             Button("OK", role: .cancel) {}
+            if !resultSuccess && uninstaller.privacyHelpSuggested {
+                Button("Open App Management Settings") { AppUninstaller.openPrivacySettings(.appManagement) }
+            }
             if !resultSuccess { Button("Rescan") { uninstaller.scanApps() } }
         } message: { Text(resultMessage) }
     }
@@ -83,12 +137,10 @@ struct UninstallerView: View {
 
             // App header
             HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.blue.opacity(0.1)).frame(width: 52, height: 52)
-                    Text(String(app.name.prefix(1)).uppercased())
-                        .font(.system(size: 26, weight: .bold)).foregroundColor(.blue)
-                }
+                Image(nsImage: AppIconCache.icon(forFile: app.path.path))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(app.name).font(.title2).bold()
                     Text(app.bundleID).font(.caption).foregroundColor(.secondary)
@@ -118,8 +170,9 @@ struct UninstallerView: View {
                     }
                     Spacer()
                     Button("Run Official Uninstaller") {
-                        NSWorkspace.shared.open(vendorURL)
+                        AppUninstaller.runVendorUninstaller(vendorURL)
                     }
+                    .help(vendorURL.pathExtension.lowercased() == "sh" ? "Opens the script in Terminal" : "Opens the uninstaller")
                     .buttonStyle(.borderedProminent).tint(.green).controlSize(.small)
                 }
                 .padding(10)
@@ -128,67 +181,64 @@ struct UninstallerView: View {
                 .padding(.horizontal)
             }
 
-            // ── Pre-flight issues (blockers, running app, snapshots…) ─────
-            // These were computed before but never shown anywhere.
+            // ── Blockers stay visible; everything else lives in ONE collapsed group ─────
+            // Up to a dozen stacked banners and a multi-line advisory panel used to sit above the file
+            // list; in a 640 pt window that squeezed the list — the thing you must review — to almost
+            // nothing.
             if !uninstaller.isFindingFiles {
-                ForEach(Array(uninstaller.preflightIssues.enumerated()), id: \.offset) { _, issue in
-                    BannerView(
-                        title: issue.title,
-                        subtitle: issue.detail,
-                        style: issue.severity == .blocker ? .critical : (issue.severity == .warning ? .warning : .info),
-                        actionLabel: nil,
-                        action: nil)
+                ForEach(Array(blockerIssues.enumerated()), id: \.offset) { _, issue in
+                    BannerView(title: issue.title, subtitle: issue.detail, style: .critical,
+                               actionLabel: nil, action: nil)
+                        .padding(.horizontal)
+                }
+
+                if noteCount > 0 {
+                    DisclosureGroup(isExpanded: $showNotes) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(otherIssues.enumerated()), id: \.offset) { _, issue in
+                                BannerView(title: issue.title, subtitle: issue.detail,
+                                           style: issue.severity == .warning ? .warning : .info,
+                                           actionLabel: nil, action: nil)
+                            }
+                            if uninstaller.launchSvcCount() > 0 {
+                                BannerView(
+                                    title: "\(uninstaller.launchSvcCount()) background service(s) will be unloaded first",
+                                    subtitle: "MacGuard runs launchctl to stop them before deleting their plist files — this prevents re-spawning",
+                                    style: .info, actionLabel: nil, action: nil)
+                            }
+                            if uninstaller.adminFileCount() > 0 {
+                                BannerView(
+                                    title: "\(uninstaller.adminFileCount()) system file(s) require your admin password",
+                                    subtitle: "One password prompt will handle all of them at once",
+                                    style: .warning, actionLabel: nil, action: nil)
+                            }
+                            if uninstaller.sipFileCount() > 0 {
+                                // Harmless, so not red: macOS protects these and no app can remove them.
+                                BannerView(
+                                    title: "\(uninstaller.sipFileCount()) SIP-protected file(s) will be skipped",
+                                    subtitle: "macOS owns these; they take no storage worth reclaiming.",
+                                    style: .info, actionLabel: nil, action: nil)
+                            }
+                            ForEach(uninstaller.advisoryWarnings, id: \.self) { warning in
+                                Text(warning)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .padding(.leading, 4)
+                            }
+                        }
+                        .padding(.top, 8)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.bubble").foregroundColor(.orange)
+                            Text("Notes before you uninstall (\(noteCount))")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04))
+                    .cornerRadius(8)
                     .padding(.horizontal)
                 }
-            }
-
-            // ── Warning banners ───────────────────────────
-            if !uninstaller.isFindingFiles {
-                if uninstaller.launchSvcCount() > 0 {
-                    BannerView(
-                        title: "\(uninstaller.launchSvcCount()) background service(s) will be unloaded first",
-                        subtitle: "MacGuard will run launchctl to stop them before deleting their plist files — this prevents re-spawning",
-                        style: .info,
-                        actionLabel: nil,
-                        action: nil)
-                }
-                if uninstaller.adminFileCount() > 0 {
-                    BannerView(
-                        title: "\(uninstaller.adminFileCount()) system file(s) require your admin password",
-                        subtitle: "One password prompt will handle all of them at once",
-                        style: .warning,
-                        actionLabel: nil,
-                        action: nil)
-                }
-                if uninstaller.sipFileCount() > 0 {
-                    BannerView(
-                        title: "\(uninstaller.sipFileCount()) SIP-protected file(s) cannot be deleted",
-                        subtitle: "These are owned by macOS SIP and cannot be removed by any app. They take no storage worth reclaiming.",
-                        style: .critical,
-                        actionLabel: nil,
-                        action: nil)
-                }
-            }
-
-            // ── Advisory warnings (VPN, TCC, Dock, Keychain) ──────
-            if !uninstaller.advisoryWarnings.isEmpty && !uninstaller.isFindingFiles {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Image(systemName: "info.circle.fill").foregroundColor(.blue)
-                        Text("Manual action required after uninstall")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    ForEach(uninstaller.advisoryWarnings, id: \.self) { warning in
-                        Text(warning)
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .padding(.leading, 4)
-                    }
-                }
-                .padding(10)
-                .background(Color.blue.opacity(0.06))
-                .cornerRadius(8)
-                .padding(.horizontal)
             }
 
             Divider().padding(.horizontal)
@@ -216,6 +266,7 @@ struct UninstallerView: View {
                     }
                     Button("↻ Rescan") { uninstaller.findRelatedFiles(for: app) }
                         .buttonStyle(.bordered).controlSize(.small)
+                        .disabled(uninstaller.isUninstalling)
                 }
             }
             .padding(.horizontal)
@@ -294,8 +345,20 @@ struct UninstallerView: View {
                     }
                     .padding(.vertical, 2)
                     .opacity(file.isSIPProtected || !uninstaller.isIncluded(file) ? 0.5 : 1.0)
+                    // This list is what gets permanently deleted — let people check what each entry really is.
+                    .help(file.url.path)
+                    .contextMenu {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([file.url])
+                        }
+                        Button("Copy Path") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(file.url.path, forType: .string)
+                        }
+                    }
                 }
                 .listStyle(.bordered)
+                .frame(minHeight: 160)
                 .padding(.horizontal)
             }
 
@@ -373,7 +436,7 @@ struct UninstallerView: View {
                 .font(.system(size: 56)).foregroundColor(.secondary.opacity(0.35))
             Text("Select an app to uninstall")
                 .font(.title3).foregroundColor(.secondary)
-            Text("4-layer deep scan: Spotlight · pkgutil · ~/Library · /Library")
+            Text("Looks in ~/Library, /Library, Spotlight and installer receipts")
                 .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
             if uninstaller.isScanning {
                 ProgressView("Scanning apps…").padding(.top, 8)

@@ -42,7 +42,7 @@ Rules you must follow:
 Respond ONLY with valid JSON in exactly this format, no preamble, no markdown:
 {
   "overrides": [
-    {"path": "/exact/path", "safety": "safe|caution|review", "category": "Cache|Log|Temporary|Download|Large Media|App Data|User File|Other", "reason": "short reason", "include": true}
+    {"path": "/exact/path", "safety": "safe|caution|review", "category": "Cache|Log|Temporary|Download|Large Media|App Data|User File|Developer|Cookies|Backups|Other", "reason": "short reason", "include": true}
   ],
   "extraPaths": [
     {"path": "/suggested/path", "safety": "safe|caution|review", "category": "Cache", "reason": "short reason", "sizeMB": 0}

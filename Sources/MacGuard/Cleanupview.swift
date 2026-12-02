@@ -42,6 +42,13 @@ struct CleanupView: View {
         }
         .frame(minWidth: 800, minHeight: 600)
         .background(Color(NSColor.windowBackgroundColor))
+        // After the last item of the selected category is removed its tab disappears; without this the list
+        // would be left empty with no tab selected and no explanation.
+        .onChange(of: engine.suggestions.count) { _ in
+            if let cat = selectedCategory, !engine.suggestions.contains(where: { $0.category == cat }) {
+                selectedCategory = nil
+            }
+        }
         .alert(resultSuccess ? "Done" : "Error", isPresented: Binding(get: { resultMessage != nil }, set: { if !$0 { resultMessage = nil } })) {
             Button("OK") {
                 resultMessage = nil
@@ -55,10 +62,10 @@ struct CleanupView: View {
                 engine.moveToTrash { count, freed, err in
                     if let err {
                         // Partial failure: still tell the user what *did* get moved.
-                        let done = count > 0 ? "✅ Moved \(count) item(s) to Trash (\(DiskItem.formatSize(freed)) freed).\n\n" : ""
+                        let done = count > 0 ? "✅ Moved \(count) item(s) to Trash (\(DiskItem.formatSize(freed)) — empty the Trash to free the space).\n\n" : ""
                         resultMessage = done + err; resultSuccess = false
                     }
-                    else { resultMessage = "✅ Moved \(count) items to Trash (\(DiskItem.formatSize(freed)) freed)"; resultSuccess = true }
+                    else { resultMessage = "✅ Moved \(count) items to Trash (\(DiskItem.formatSize(freed))).\n\nThe space is freed once you empty the Trash."; resultSuccess = true }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -89,6 +96,7 @@ struct CleanupView: View {
         VStack(spacing: 0) {
             if engine.isAIEnhancing { aiBanner }
             if let summary = engine.aiSummary { aiSummaryBanner(summary) }
+            if let notice = engine.scanNotice { scanNoticeBanner(notice) }
             
             HStack(spacing: 0) {
                 // Suggestions Panel
@@ -261,6 +269,7 @@ struct CleanupView: View {
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .controlSize(.large)
+                    .disabled(engine.isDeleting)
                 }
             }
             
@@ -288,6 +297,22 @@ struct CleanupView: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
         .background(Color.purple.opacity(0.05))
+    }
+
+    private func scanNoticeBanner(_ notice: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "info.circle.fill")
+                .foregroundColor(.blue)
+                .font(.system(size: 14))
+            Text(notice)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .background(Color.blue.opacity(0.05))
     }
 
     private func aiSummaryBanner(_ summary: String) -> some View {
@@ -329,8 +354,15 @@ struct CleanupView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 64))
                 .foregroundColor(.teal.opacity(0.2))
-            Text("Folder is clean!")
+            Text("Nothing to clean up")
                 .font(.system(size: 20, weight: .bold))
+            if let notice = engine.scanNotice {
+                Text(notice)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+            }
             Button("Done") { onDone() }
                 .buttonStyle(.borderedProminent)
                 .tint(.teal)
@@ -347,6 +379,9 @@ struct CleanupView: View {
         case .largeMedia: return .purple
         case .appData:    return .red
         case .userFile:   return .indigo
+        case .developer:  return .mint
+        case .cookies:    return .brown
+        case .backup:     return .pink
         case .unknown:    return .secondary
         }
     }
@@ -389,6 +424,14 @@ private struct SuggestionRowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1)
+                    // Where it lives — the one thing you need to see before ticking a box. It was missing.
+                    Text(CleanupAIMerge.collapse((item.url.path as NSString).deletingLastPathComponent,
+                                                 home: NSHomeDirectory()))
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.head)
                     Text(item.reason)
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
@@ -411,6 +454,7 @@ private struct SuggestionRowView: View {
                         Text("\(item.confidence)%")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(confidenceColor)
+                            .help("How sure MacGuard is that this is safe to remove — \(item.confidenceLabel). Last used: \(item.lastAccessedLabel).")
                     }
                 }
             }
@@ -418,6 +462,20 @@ private struct SuggestionRowView: View {
             .background(isHovered ? Color.primary.opacity(0.03) : Color.clear)
         }
         .buttonStyle(.plain)
+        .help("\(item.url.path)\n\(item.reason)")
+        .contextMenu {
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: "")
+            }
+            Button("Copy Path") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.url.path, forType: .string)
+            }
+            Divider()
+            Button(isStaged ? "Remove from Selection" : "Add to Selection") { onToggle() }
+        }
+        .accessibilityLabel("\(item.name), \(item.sizeLabel), \(item.safety.label)")
+        .accessibilityValue(isStaged ? "Selected for removal" : "Not selected")
     }
     
     private var safetyColor: Color {
@@ -461,8 +519,11 @@ private struct StagedRow: View {
                     .foregroundColor(.secondary.opacity(0.3))
             }
             .buttonStyle(.plain)
+            .help("Remove from selection")
+            .accessibilityLabel("Remove \(item.name) from selection")
         }
         .padding(.vertical, 8)
+        .help(item.url.path)
     }
 }
 
@@ -508,6 +569,7 @@ private struct PermanentDeleteConfirmSheet: View {
     @Binding var confirmText: String
     let onConfirm: () -> Void
     let onCancel: () -> Void
+    @FocusState private var fieldFocused: Bool
     
     var body: some View {
         VStack(spacing: 24) {
@@ -530,12 +592,15 @@ private struct PermanentDeleteConfirmSheet: View {
                 TextField("", text: $confirmText)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
+                    .focused($fieldFocused)
+                    .onSubmit { if confirmText == "DELETE" { onConfirm() } }
             }
             
             HStack(spacing: 12) {
                 Button("Cancel", action: onCancel)
                     .buttonStyle(.bordered)
                     .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)           // Esc
                 
                 Button("Delete Forever", action: onConfirm)
                     .buttonStyle(.borderedProminent)
@@ -546,5 +611,6 @@ private struct PermanentDeleteConfirmSheet: View {
         }
         .padding(40)
         .frame(width: 400)
+        .onAppear { fieldFocused = true }       // you can start typing immediately
     }
 }

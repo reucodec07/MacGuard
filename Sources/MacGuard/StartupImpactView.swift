@@ -31,6 +31,10 @@ struct StartupImpactView: View {
     @State private var selectedItem: ScoredLoginItem?
     @State private var showInspector = false
     @State private var toast: Toast?
+    /// Switching an item off from the inspector used to happen with one click and no question (the Login
+    /// Items tab always asked).
+    @State private var pendingDisable: LoginItem?
+    @FocusState private var searchFocused: Bool
     @State private var cancellables = Set<AnyCancellable>()
 
     var filtered: [ScoredLoginItem] {
@@ -83,7 +87,6 @@ struct StartupImpactView: View {
                     .padding(24)
                 }
             }
-            .blur(radius: showInspector ? 2 : 0)
             
             InspectorPane(title: "Impact Analysis", isPresented: $showInspector) {
                 Group {
@@ -91,10 +94,9 @@ struct StartupImpactView: View {
                         // Always show the latest score / live CPU for the selected item, not a snapshot.
                         let scored = scorer.scoredItems.first { $0.id == picked.id } ?? picked
                         StartupImpactInspector(scored: scored) {
-                            manager.toggle(scored.item) { ok, msg in
-                                toast = ok ? .success("Updated startup status") : .error(msg)
-                                if ok { showInspector = false }
-                            }
+                            let item = scored.item
+                            if item.isEnabled && (item.plistURL != nil || item.isClassicLoginItem) { pendingDisable = item }
+                            else { performToggle(item) }
                         }
                     } else {
                         Color.clear
@@ -109,6 +111,35 @@ struct StartupImpactView: View {
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear { startMonitoring() }
         .onDisappear { stopMonitoring() }
+        .sectionShortcuts(searchFocus: $searchFocused) {
+            scorer.resetCache()
+            manager.refresh()
+        }
+        .confirmationDialog(
+            pendingDisable?.isClassicLoginItem == true ? "Remove from Login Items?" : "Disable at startup?",
+            isPresented: Binding(get: { pendingDisable != nil }, set: { if !$0 { pendingDisable = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDisable
+        ) { item in
+            Button(item.isClassicLoginItem ? "Remove \(item.displayName) from Login Items" : "Disable \(item.displayName)",
+                   role: .destructive) { performToggle(item) }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            if item.isClassicLoginItem {
+                Text("\(item.displayName) will no longer open when you log in. The app itself is not deleted.")
+            } else {
+                Text(item.type.requiresAdmin
+                     ? "\(item.displayName) runs as root. You will be asked for your administrator password."
+                     : "\(item.displayName) will no longer start automatically. You can turn it back on at any time.")
+            }
+        }
+    }
+
+    private func performToggle(_ item: LoginItem) {
+        manager.toggle(item) { ok, msg in
+            toast = ok ? .success(msg.isEmpty ? "Updated startup status" : msg) : .error(msg)   // say what actually happened
+            if ok { showInspector = false }
+        }
     }
 
     // MARK: - Components
@@ -129,10 +160,12 @@ struct StartupImpactView: View {
             .buttonStyle(.bordered)
             .disabled(manager.isLoading)
             .help("Rescan startup items")
+            .accessibilityLabel("Rescan startup items")
             
             TextField("Search Startup Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 200)
+                .focused($searchFocused)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
@@ -194,9 +227,9 @@ struct StartupImpactView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 400)
+            .frame(maxWidth: 340)
             
-            Spacer()
+            Spacer(minLength: 8)
             
             if scorer.liveCount > 0 {
                 HStack(spacing: 6) {
@@ -228,7 +261,7 @@ struct StartupImpactView: View {
                                 .fill(scored.score.level.color.opacity(0.1))
                                 .frame(width: 44, height: 44)
                             if let appURL = scored.item.associatedApp {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                                Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                                     .resizable().scaledToFit()
                                     .frame(width: 32, height: 32).cornerRadius(6)
                             } else {
@@ -241,7 +274,7 @@ struct StartupImpactView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scored.item.displayName)
                                 .font(.system(size: 14, weight: .bold))
-                            Text(scored.item.identifier)
+                            Text(scored.item.displayIdentifier)
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
@@ -251,6 +284,8 @@ struct StartupImpactView: View {
                         
                         if scored.score.isRunning {
                            Circle().fill(Color.green).frame(width: 6, height: 6)
+                               .help("Running right now")
+                               .accessibilityLabel("Running")
                         }
                         
                         VStack(alignment: .trailing, spacing: 4) {
@@ -275,9 +310,13 @@ struct StartupImpactView: View {
                             .foregroundColor(.secondary)
                     }
                     .padding(16)
-                    .background(Color.clear)
+                    // Which row the open inspector belongs to (nothing marked it before).
+                    .background(showInspector && selectedItem?.id == scored.id
+                                ? Color.accentColor.opacity(0.12) : Color.clear)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(scored.item.displayName), startup impact \(scored.score.numeric) of 100, \(scored.score.level.rawValue)")
+                .accessibilityAddTraits(showInspector && selectedItem?.id == scored.id ? .isSelected : [])
                 
                 if scored.id != filtered.last?.id {
                     Divider().padding(.leading, 76)
@@ -302,12 +341,21 @@ struct StartupImpactView: View {
         .frame(maxWidth: .infinity, minHeight: 400)
     }
 
+    private var emptyStateText: String {
+        if !searchText.isEmpty { return "No startup items match “\(searchText)”" }
+        switch filter {
+        case .all:       return "No startup items found"
+        case .attention: return "No heavy startup items found"
+        case .live:      return "None of your startup items are running right now"
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 20) {
-            Image(systemName: "checkmark.seal.fill")
+            Image(systemName: searchText.isEmpty ? "checkmark.seal.fill" : "magnifyingglass")
                 .font(.system(size: 64))
                 .foregroundStyle(.secondary.opacity(0.2))
-            Text("No heavy startup items found")
+            Text(emptyStateText)
                 .font(.headline)
                 .foregroundColor(.secondary)
         }
@@ -342,132 +390,6 @@ struct StartupImpactView: View {
 
 // MARK: — Score Row
 
-struct ScoreRow: View {
-    let scored:     ScoredLoginItem
-    let isExpanded: Bool
-    let onExpand:   () -> Void
-    let onDisable:  () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Main row
-            HStack(spacing: 12) {
-                // App icon or type icon
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(scored.score.level.color.opacity(0.08))
-                        .frame(width: 42, height: 42)
-                    if let appURL = scored.item.associatedApp {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
-                            .resizable().scaledToFit()
-                            .frame(width: 32, height: 32).cornerRadius(6)
-                    } else {
-                        Image(systemName: scored.item.type.icon)
-                            .font(.system(size: 18))
-                            .foregroundColor(scored.item.type.color)
-                    }
-                }
-
-                // Name + badges
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        Text(scored.item.displayName)
-                            .fontWeight(.medium)
-                            .foregroundColor(scored.item.isEnabled ? .primary : .secondary)
-                        LevelBadge(level: scored.score.level)
-                        SourceBadge(source: scored.score.source)
-                    }
-                    Text(scored.item.identifier)
-                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                    Text(scored.item.startupScope)
-                        .font(.caption2).foregroundColor(.secondary.opacity(0.7))
-                }
-
-                Spacer()
-
-                // Live CPU/RAM pills (visible only when process is running)
-                if scored.score.isRunning,
-                   let cpu = scored.score.liveCPU,
-                   let mem = scored.score.liveMemMB {
-                    HStack(spacing: 6) {
-                        LivePill(label: String(format: "%.1f%%", cpu),
-                                 icon: "cpu", color: cpu > 30 ? .orange : .blue)
-                        LivePill(
-                            label: mem >= 1024
-                                ? String(format: "%.1fG", mem / 1024)
-                                : String(format: "%.0fM", mem),
-                            icon: "memorychip",
-                            color: mem > 500 ? .orange : .purple)
-                    }
-                }
-
-                // Numeric score + bar
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("\(scored.score.numeric)")
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
-                        .foregroundColor(scored.score.level.color)
-                    ScoreBar(value: scored.score.numeric, color: scored.score.level.color)
-                        .frame(width: 72, height: 5)
-                }
-
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10)).foregroundColor(.secondary)
-                    .frame(width: 18)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .contentShape(Rectangle())
-            .onTapGesture { onExpand() }
-            .onHover { hovered = $0 }
-            .background(hovered ? Color.primary.opacity(0.04) : Color.clear)
-
-            // Expanded detail
-            if isExpanded {
-                expandedDetail
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .background(Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
-    }
-
-    var expandedDetail: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Divider().padding(.horizontal, 12)
-
-            // Score factors
-            if !scored.score.factors.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Score breakdown")
-                        .font(.caption).fontWeight(.semibold).foregroundColor(.secondary)
-                    ForEach(scored.score.factors, id: \.self) { factor in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(scored.score.level.color)
-                                .frame(width: 4, height: 4)
-                            Text(factor).font(.caption).foregroundColor(.primary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-            }
-
-            // Action buttons
-            HStack(spacing: 8) {
-                if scored.item.isEnabled {
-                    Button { onDisable() } label: {
-                        Label("Disable at Startup", systemImage: "xmark.circle")
-                    }
-                    .buttonStyle(.bordered).controlSize(.small).tint(.orange)
-                } else {
-                    Label("Already disabled", systemImage: "checkmark.circle.fill")
-                        .font(.caption).foregroundColor(.green)
-                }
-            }
-            .padding(.horizontal, 14).padding(.bottom, 10)
-        }
-    }
-}
 
 // MARK: — Supporting views
 
@@ -532,18 +454,4 @@ struct ScoreBar: View {
     }
 }
 
-struct DistributionBadge: View {
-    let level: StartupScore.Level
-    let count: Int
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: level.icon)
-                .font(.system(size: 10)).foregroundColor(level.color)
-            Text("\(count) \(level.rawValue)")
-                .font(.caption).fontWeight(.medium)
-        }
-        .padding(.horizontal, 7).padding(.vertical, 4)
-        .background(level.color.opacity(0.1))
-        .cornerRadius(6)
-    }
-}
+

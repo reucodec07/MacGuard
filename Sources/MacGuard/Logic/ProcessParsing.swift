@@ -130,13 +130,26 @@ struct CPUTicks: Equatable {
 }
 
 enum SystemMath {
+    /// How far a 32-bit kernel tick counter moved. `host_statistics` hands back `natural_t` (32-bit)
+    /// counters that are summed over every core, so each wraps after roughly 50 days of uptime on a
+    /// 10-core Mac. A wrap is a small forward step (…, 4294967290, 4294967295, 0, 3); anything that
+    /// would need an implausibly large step means the counters were reset, which is `nil`.
+    static func tickDelta(_ current: UInt64, _ previous: UInt64) -> UInt64? {
+        if current >= previous { return current - previous }
+        let wrapped = (UInt64(1) << 32) - previous + current
+        return wrapped < (UInt64(1) << 31) ? wrapped : nil
+    }
+
     /// Busy percentage (0…100) between two tick samples; 0 if nothing elapsed or counters reset.
+    /// (A wrapped counter used to read as "reset" and show a single 0 % sample.)
     static func cpuUsagePercent(previous: CPUTicks, current: CPUTicks) -> Double {
-        guard current.total > previous.total, current.idle >= previous.idle else { return 0 }
-        let totalDelta = Double(current.total - previous.total)
-        let idleDelta = Double(current.idle - previous.idle)
+        guard let user = tickDelta(current.user, previous.user),
+              let system = tickDelta(current.system, previous.system),
+              let idle = tickDelta(current.idle, previous.idle),
+              let nice = tickDelta(current.nice, previous.nice) else { return 0 }
+        let totalDelta = Double(user &+ system &+ idle &+ nice)
         guard totalDelta > 0 else { return 0 }
-        return min(100, max(0, (1.0 - idleDelta / totalDelta) * 100.0))
+        return min(100, max(0, (1.0 - Double(idle) / totalDelta) * 100.0))
     }
 
     /// "Memory Used" as Activity Monitor reports it: App Memory (internal − purgeable) + Wired + Compressed.
@@ -150,6 +163,10 @@ enum SystemMath {
 
 struct SystemSnapshot: Equatable {
     var cpuPercent: Double = 0          // 0…100 across all cores
+    /// 1 / 5 / 15-minute load averages (runnable tasks — above `coreCount` means the machine is oversubscribed).
+    var load1: Double = 0
+    var load5: Double = 0
+    var load15: Double = 0
     var memoryUsedBytes: UInt64 = 0
     var memoryTotalBytes: UInt64 = 0
     var coreCount: Int = max(1, ProcessInfo.processInfo.activeProcessorCount)

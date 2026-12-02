@@ -40,8 +40,14 @@ enum AppSection: String, CaseIterable, Identifiable {
 // MARK: — ContentView
 
 struct ContentView: View {
-    @State private var selected: AppSection = .activity
-    
+    @State private var selected: AppSection
+
+    /// Reopen on the tab the user was last on (it always reset to "Activity" before).
+    init() {
+        let saved = UserDefaults.standard.string(forKey: "selectedSection") ?? ""
+        _selected = State(initialValue: AppSection(rawValue: saved) ?? .activity)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             sidebar
@@ -54,6 +60,15 @@ struct ContentView: View {
         }
         .frame(minWidth: 1000, minHeight: 640)
         .background(Color(NSColor.windowBackgroundColor))
+        .onChange(of: selected) { newValue in
+            UserDefaults.standard.set(newValue.rawValue, forKey: "selectedSection")
+        }
+        // ⌘1…⌘6 (View menu) jump straight to a tab.
+        .onReceive(NotificationCenter.default.publisher(for: .selectSection)) { note in
+            if let index = note.object as? Int, AppSection.allCases.indices.contains(index) {
+                selected = AppSection.allCases[index]
+            }
+        }
     }
 
     // MARK: - Sidebar
@@ -62,14 +77,22 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 0) {
             appHeader
             
-            List(selection: $selected) {
-                ForEach(AppSection.allCases) { section in
-                    SidebarItem(section: section, isSelected: selected == section)
-                        .tag(section)
-                        .onTapGesture { selected = section }
+            // Plain buttons instead of a `List(selection:)`: the List drew its own accent-colour selection
+            // behind the custom highlight (a double highlight), and only the icon/label — not the whole
+            // row — reacted to clicks.
+            VStack(spacing: 2) {
+                ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
+                    Button {
+                        selected = section
+                    } label: {
+                        SidebarItem(section: section, isSelected: selected == section)
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(section.label)  (⌘\(index + 1))")
+                    .accessibilityAddTraits(selected == section ? .isSelected : [])
                 }
             }
-            .listStyle(.sidebar)
+            .padding(.horizontal, 10)
             
             Spacer()
             
@@ -100,11 +123,16 @@ struct ContentView: View {
     private var footer: some View {
         VStack(spacing: 8) {
             Divider().padding(.horizontal, 16)
-            Text("MacGuard v1.0")
+            Text(versionText)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(.secondary.opacity(0.6))
                 .padding(.bottom, 16)
         }
+    }
+
+    private var versionText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return "MacGuard v\(version ?? "dev")"     // was a hard-coded "v1.0"
     }
 
     // MARK: - Content panel
@@ -156,6 +184,7 @@ struct SidebarItem: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
+        .contentShape(Rectangle())     // the whole row is the click target, not just the icon and text
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected

@@ -73,6 +73,28 @@ final class LoginItemsManagerTests: XCTestCase {
         XCTAssertEqual(Set(result.map { $0.id }).count, result.count)
     }
 
+    func testOpenAtLoginRowWinsOverTheSameAppFromBTM() {
+        // The same app can come from BTM (no way to remove it) and from System Events (can be removed).
+        let btm = LoginItem(identifier: "com.dropbox.client", plistURL: nil, type: .loginItem, developerName: "Dropbox",
+                            developerID: "G7", rawDisposition: 0x3, associatedApp: URL(fileURLWithPath: "/Applications/Dropbox.app"))
+        let classic = LoginItem(identifier: "com.dropbox.client", plistURL: nil, type: .loginItem, developerName: "",
+                                developerID: "", rawDisposition: 0x3, associatedApp: URL(fileURLWithPath: "/Applications/Dropbox.app"),
+                                btmName: "Dropbox", classicLoginItemPath: "/Applications/Dropbox.app")
+        let result = LoginItemsManager.dedupe([btm, classic])
+        XCTAssertEqual(result.count, 1)
+        XCTAssertTrue(result[0].isClassicLoginItem, "the removable record must survive the merge")
+    }
+
+    func testClassicLoginItemsAreEnabledAndHaveNoPlist() {
+        let item = LoginItem(identifier: "loginitem:/Applications/X.app", plistURL: nil, type: .loginItem, developerName: "",
+                             developerID: "", rawDisposition: 0x3, classicLoginItemPath: "/Applications/X.app")
+        XCTAssertTrue(item.isEnabled)
+        XCTAssertNil(item.plistURL)
+        XCTAssertTrue(item.isClassicLoginItem)
+        XCTAssertFalse(LoginItem(identifier: "a", plistURL: nil, type: .loginItem, developerName: "", developerID: "",
+                                 rawDisposition: 0x3).isClassicLoginItem)
+    }
+
     func testWatchers() async throws {
         // Skipping brittle test in unit test environment. 
         // Logic verified: O_EVTONLY + DispatchSource works in app-level testing.

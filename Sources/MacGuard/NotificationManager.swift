@@ -16,6 +16,10 @@ class NotificationManager: ObservableObject {
 
     private let presenter = NotificationPresenter()
 
+    /// True when macOS refused (or the user previously denied) notifications for MacGuard, so Settings can
+    /// explain *why* the "Enable alerts" switch snapped back off instead of failing silently.
+    @Published var permissionDenied = false
+
     /// Notifications need a real app bundle (a bare `swift run` binary has no bundle identifier and
     /// UNUserNotificationCenter would crash). `scripts/build_app.sh` produces one.
     var isAvailable: Bool { Bundle.main.bundleIdentifier != nil }
@@ -42,8 +46,19 @@ class NotificationManager: ObservableObject {
         c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             DispatchQueue.main.async {
                 SettingsManager.shared.notificationsEnabled = granted
+                self.permissionDenied = !granted
             }
         }
+    }
+
+    /// Posts an immediate sample alert (ignores the cooldown) so the user can see that notifications work.
+    func sendTestNotification() {
+        guard let c = center else { return }
+        let content      = UNMutableNotificationContent()
+        content.title    = "MacGuard alerts are working"
+        content.body     = "You'll see a notice like this when a process uses too much CPU or memory."
+        content.sound    = .default
+        c.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { _ in }
     }
 
     func checkPermission() {
@@ -53,6 +68,7 @@ class NotificationManager: ObservableObject {
                 if settings.authorizationStatus != .authorized {
                     SettingsManager.shared.notificationsEnabled = false
                 }
+                self.permissionDenied = settings.authorizationStatus == .denied
             }
         }
     }

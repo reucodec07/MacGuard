@@ -18,14 +18,21 @@ Built entirely in Swift using SwiftUI, targeting macOS 13+. Direct distribution 
 Real-time process monitoring using two-sample delta CPU measurement — the same method macOS Activity Monitor uses internally.
 
 - CPU% calculated from cumulative `ps time=` ticks delta between polls (not lifetime average)
-- RAM per process; real thread counts via `libproc` for your own processes
+- Memory per process is the **physical footprint** (what Activity Monitor's Memory column shows; `proc_pid_rusage`)
+  for your own processes, falling back to RSS for others; real thread counts via `libproc`
+- **Network**: system-wide download/upload rate and packets/s (from `netstat -ib`, real interfaces only — VPN
+  tunnels and bridges would double-count), per-process download/upload rate in the inspector (from `nettop`).
+  Sampling runs only while the Activity tab or the menu-bar popover is open; if a tool is missing the card says so
+- Load averages under the CPU gauge
 - Sparkline history charts (30 samples)
 - Sort by CPU, RAM, or Threads
 - Hover-reveal Quit button (SIGTERM); Quit / Force Kill in the inspector — only for your own processes
 - Auto-kill threshold — a process above the threshold for 3 polls in a row is asked to quit (SIGTERM);
   only if it keeps going is it force-killed. System and developer tools are protected
 - 2s foreground polling / 30s background polling (several screens can ask for fast polling at once)
-- Real machine-wide CPU % and memory used (from the kernel's host statistics, as Activity Monitor does)
+- Real machine-wide CPU % and memory used (from the kernel's host statistics, as Activity Monitor does). The
+  kernel's 32-bit tick counters wrap after ~50 days of uptime on a many-core Mac; that is handled instead of
+  showing a one-sample 0 %
 
 ### 🗑 App Uninstaller
 Deep app removal that handles every macOS edge case.
@@ -44,13 +51,19 @@ Deep app removal that handles every macOS edge case.
   `Name-…` / `Name …` prefixes (weak — shown, but **unticked by default**). Short generic words never match,
   Apple's own `com.apple.*` files are never claimed for a third-party app, and sibling apps are respected
   (uninstalling Chrome will not take Chrome Canary's data).
+- Data kept under a *different* name is found too, but only as a weak (unticked) match: the app's
+  `CFBundleName` / executable name (VS Code's data lives in `Code`), a sub-folder of the vendor's shared
+  folder (`Application Support/Google/Chrome`; the vendor folder itself is never offered), and anything
+  Spotlight turns up in an unusual place. Generic names (`Electron`, `Helper`, `Java` …) are ignored.
 - Every row has a checkbox; only ticked rows are deleted. Every path also passes a central safety gate
   (no `/`, `/Library`, `~`, `~/Library`, `/Applications`, SIP paths, `..` tricks …) before anything is removed.
 
 **How it deletes safely:**
-- Quit the app gracefully (then force-quit it and any of *its own* helper processes if needed)
+- Ask the app to quit and wait (it is **never** force-quit — it may be asking to save your work); its own leftover
+  helper processes are then stopped (SIGTERM, then SIGKILL)
 - `lsregister -u` (user-level Launch Services deregistration) before the bundle is deleted
-- Your LaunchAgents are `launchctl bootout`-ed as **you** before their plists go (prevents launchd re-spawn)
+- Every LaunchAgent (also those in `/Library/LaunchAgents`) is `launchctl bootout`-ed as **you** before its plist
+  goes (prevents launchd re-spawn)
 - Everything you are allowed to delete is deleted directly — **no password prompt**
 - Only what that could not remove is passed to **one** administrator script (daemons are stopped first,
   `chflags nouchg` / `chmod -RN` / `xattr -cr`, then `rm`); the script reports exactly which paths failed
@@ -65,13 +78,14 @@ Deep app removal that handles every macOS edge case.
 | Immutable flag (`uchg`) | `chflags -R nouchg` |
 | Quarantine xattr | `xattr -cr` |
 | ACL entries | `chmod -RN` |
-| App still running | `pgrep` kill by bundle ID and app name |
+| App still running | asked to quit and waited for; if it is still open (e.g. "save changes?") nothing is deleted |
+| macOS refuses the delete (App Management / Full Disk Access) | detected after the fact; the error says so and offers a button to the right Settings pane. A banner shows when Full Disk Access is off |
 | SIP-protected paths | Detected, shown with 🛡 badge, excluded |
 | Vendor uninstaller exists | Banner with "Run Official Uninstaller" |
 | Gatekeeper App Translocation | Resolved via `realpath()` syscall |
 | Read-only volume (DMG) | Detected via `statfs(MNT_RDONLY)` |
 | iCloud evicted files | Detected via `ubiquitousItemDownloadingStatusKey` |
-| Hard-linked files | `nlink` check — `spaceSaved = 0` for multi-linked files |
+| Hard-linked files | `nlink` check — `spaceSaved = 0` for multi-linked *files* (folders are exempt: their link count is not a hard-link count) |
 | Shared libraries | `pkgutil --file-info` cross-reference (cached) |
 | TCC privacy permissions | `tccutil reset All <bundleID>` |
 | Symlinks | `lstat` detection → `rm -f` (not `-rf`) |
@@ -81,14 +95,20 @@ Full visibility and control over everything that runs at login.
 
 - Parses `sfltool dumpbtm` (real `Type: app (0x2)` / `legacy agent (0x10004)` layout; may need Full Disk Access)
 - Always also scans `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`
+- Lists the apps under System Settings ▸ Login Items ▸ **Open at Login** (read through System Events, which asks
+  once for Automation permission — a banner explains it if you decline). Switching one off removes it from that
+  list; the app itself is untouched
 - Shows type (LaunchDaemon / LaunchAgent / Login Item / Background Item) and the owning app
 - Enable/disable via `launchctl enable/disable` + `bootstrap/bootout`; results are reported honestly, and the
-  on/off state comes from launchd's own override database (`launchctl print-disabled`), so it is right immediately
+  on/off state comes from launchd's own override database (`launchctl print-disabled`, plus a plist's own
+  `Disabled` key), so it is right immediately — not guessed from "is it loaded right now?"
 - Confirmation dialogs for disable / remove / bulk-disable; bulk actions act on the **selected** rows
-- LaunchDaemons (root) are handled through one administrator prompt per batch
+- LaunchDaemons (root) are handled through one administrator prompt per batch; so is deleting a plist from
+  `/Library/LaunchAgents` (unloading it needs no password, deleting it does)
 - Items registered by an app through `SMAppService` can't be toggled by other apps — MacGuard sends you to
   System Settings ▸ Login Items instead of pretending
-- FDA banner with "Relaunch Now" button (menu bar apps don't quit on window close)
+- A banner explains when macOS's Background Task Management list could not be read (it may need Full Disk Access
+  or administrator rights); everything in the launchd folders is still listed
 - Loads only once per session — guarded against SwiftUI's `onAppear` firing on every tab switch
 
 ### ⚡ Startup Impact Scorer
@@ -126,6 +146,23 @@ Two-pass folder scanner with live results.
 
 ### 🧹 Smart Cleanup (AI-powered)
 Two-phase cleanup engine: rule-based classification + optional Claude Haiku review.
+
+**Junk locations (no folder scan needed — the Disk tab's "Clean Junk" button):**
+A data-driven catalog (`Logic/JunkCatalog.swift`) looks in the usual places and offers each entry separately:
+
+| What | Where | Pre-ticked? |
+|---|---|---|
+| App caches | `~/Library/Caches/*` | ✅ yes (system-service caches `com.apple.*` / CloudKit: no) |
+| Logs, crash reports | `~/Library/Logs`, `…/CrashReporter` | ✅ yes |
+| Xcode build products, simulator caches | `~/Library/Developer/…` | ✅ yes |
+| npm cache; Slack / VS Code / Discord caches | `~/.npm/_cacache`, `…/Application Support/<app>/Cache` | ✅ yes (only while that app is closed) |
+| **Cookies** — Safari, Chrome, Brave, Edge, Vivaldi, Chromium, Firefox (per profile) | browser data folders | ❌ never — clearing them signs you out of every site; skipped while the browser is open |
+| Gradle / Cargo / `~/.cache`, iOS DeviceSupport, saved window state, Mail downloads | various | ❌ no (review first) |
+| Old installers (`.dmg/.pkg/.iso` in Downloads, >30 days) | `~/Downloads` | ❌ no |
+| Xcode archives, iPhone/iPad backups | `~/Library/…` | ❌ no — may be the only copy |
+
+Only ticked items are touched, items go to the Trash (nothing is permanent unless you separately confirm it), and every
+path passes the same deletion gate as the uninstaller. Items of an app that is running are skipped, with a note.
 
 **Phase 1 — Rule engine (instant):**
 
@@ -252,7 +289,7 @@ views only load when nothing has been loaded yet:
 ```
 
 ### sfltool + Full Disk Access
-`sfltool dumpbtm` works silently with FDA, returns empty without it. The FDA banner has a "Relaunch Now" button that calls `NSWorkspace.openApplication` + `NSApp.terminate` — the only reliable way to get FDA to activate for a menu bar app that never fully quits.
+`sfltool dumpbtm` may return nothing without Full Disk Access (or root). MacGuard does not depend on it: the launchd folders are always scanned and the "Open at Login" apps come from System Events. Granting Full Disk Access only takes effect after MacGuard is quit and reopened.
 
 ### DiskAnalyzer Cancellation
 Uses `private var scanGeneration: Int` incremented on each new scan. Every async operation checks `scanGeneration == gen` before publishing. `DispatchWorkItem` cancellation was abandoned — inverted guard logic caused scans to exit immediately.
@@ -289,6 +326,8 @@ Keychain item after you rebuild. Sign with a stable identity (`SIGN_IDENTITY="De
 ### Permissions you may be asked for
 - **Full Disk Access** (System Settings ▸ Privacy & Security) — complete Login Items (BTM) data, and scanning
   folders such as `~/Library/Mail`. Everything still works without it, with less detail.
+- **Automation (System Events)** — to list and remove your "Open at Login" apps. Declining only hides those.
+- **App Management** — macOS 13+ may require it before MacGuard can delete another app.
 - **Administrator password** — only when something truly needs root (LaunchDaemons, files in `/Library`).
 - **Notifications** — only if you enable CPU/RAM alerts.
 
@@ -339,21 +378,22 @@ scripts/portable_check.sh       # Foundation-only logic: parsers, safety gates, 
 ### Project Structure Notes for Contributors
 
 **Adding a new Uninstaller scan layer:**
-`AppUninstaller.findRelatedFiles()` runs four layers (Spotlight, pkgutil, directory scan, var/folders). Add a Layer 5 by appending to the `found` array before the final sort. Use the existing `add(_:source:)` closure pattern.
+`LeftoverScanner.scan(app:installedBundleIDs:)` (in `AppUninstaller.swift`) runs three layers: the usual Library folders (plus the per-user temp/cache dirs), a Spotlight name search, and installer receipts. Add another by producing candidate paths and passing each through `consider(_:source:strength:…)` — it applies the strict `LeftoverMatcher`, the deletion safety gate (`UninstallSafety`) and de-duplication for you. New matching rules belong in `Logic/LeftoverMatching.swift` with a test in `Tests/MacGuardTests/Portable/`.
 
 **Adding a new Startup Impact heuristic:**
 `StartupScorer.heuristicScore()` is a simple additive scoring function. Add new plist key checks in the `guard let plistURL` block. Score contributions should sum to ≤ 100 across all signals.
 
 **Adding a new Cleanup category:**
-1. Add case to `CleanupCategory` enum in `CleanupEngine.swift`
-2. Add detection rule in `classify()` using `makeItem(category:safety:reason:)`
-3. Add color in `CleanupView.colorFor()` and `DiskAnalyzerView`
+1. Add the case to `CleanupCategory` in `Logic/CleanupModel.swift`
+2. Add the detection rule in `CleanupRules.classify()` (`Logic/CleanupRules.swift`) and a confidence entry in `CleanupRules.confidence()`
+3. Add a colour in `CleanupView.colorFor()`
+4. Add tests in `Tests/MacGuardTests/Portable/CleanupSafetyTests.swift`
 
-**Adding a new AI filter criterion:**
-The precision filter in `CleanupEngine.analyse()` has four numbered criteria. Add a fifth `if` block returning `true` for items that need AI review. Keep it conservative — false positives cost tokens, false negatives just mean the rule engine handles it.
+**Changing what the AI may do:**
+`CleanupAIMerge.merge()` (`Logic/CleanupAIMerge.swift`) is the single place where AI feedback is applied. It is deliberately advisory-only — it can drop a suggestion or make it more cautious, never raise safety or confidence — and `AIMergeInvariantTests` enforces that over randomized hostile responses. Keep those invariants when changing it.
 
-**Replacing NSAppleScript with SMAppService:**
-See comments marked `// PRIVILEGE ESCALATION NOTE:` in `AppUninstaller.swift`. The XPC protocol is designed and ready in concept — three files needed: `MacGuardHelperProtocol.swift`, `MacGuardHelper/main.swift`, `MacGuard/PrivilegedHelper.swift`.
+**Replacing the `osascript` admin escalation with a privileged helper:**
+All root work goes through `ProcessRunner.runAdminScript(_:)`, and the scripts are built in `Logic/UninstallScript.swift` and `Logic/LaunchctlScripts.swift` (pure, tested). A helper (SMAppService + XPC) would replace `runAdminScript`'s transport only; the script builders and the safety gate stay as they are.
 
 ### Pull Request Guidelines
 

@@ -46,7 +46,7 @@ final class ProcessMonitorIntegrationTests: XCTestCase {
         let me = AppProcess(pid: getpid(), name: "self", path: "", cpuPercent: 0, rawCPU: 0,
                             memoryMB: 1, threads: 1, uid: getuid(), user: "me")
         XCTAssertFalse(monitor.forceKillProcess(me), "must never signal itself")
-        XCTAssertNotNil(monitor.actionMessage)
+        XCTAssertEqual(monitor.actionNotice?.kind, .error, "a refused signal must be reported as an error")
     }
 
     func testForegroundOwnersAreIndependent() {
@@ -112,6 +112,15 @@ final class StartupScorerTests: XCTestCase {
         XCTAssertLessThanOrEqual(scorer.score(agent, live: hog).numeric, 100)
     }
 
+    func testRunningIdleItemNeverScoresBelowItsStaticScore() throws {
+        let scorer = StartupScorer()
+        let daemon = try item(type: .launchDaemon, plist: ["KeepAlive": true, "RunAtLoad": true, "Sockets": ["x": 1]])
+        let idle = AppProcess(pid: 97, name: "z", path: "/z", cpuPercent: 0, rawCPU: 0, memoryMB: 5,
+                              threads: 1, uid: 0, user: "root")
+        XCTAssertGreaterThanOrEqual(scorer.score(daemon, live: idle).numeric, scorer.heuristicScore(daemon).numeric,
+                                    "starting the process must not make the item look cheaper")
+    }
+
     func testIdentityIsStableAcrossScoringPasses() throws {
         let a = try item(type: .launchAgent, plist: [:])
         XCTAssertEqual(ScoredLoginItem(item: a, score: StartupScorer().heuristicScore(a)).id, a.identifier)
@@ -142,6 +151,11 @@ final class UninstallerIntegrationTests: XCTestCase {
         let result = await LeftoverScanner.scan(app: app, installedBundleIDs: [])
         let paths = result.files.map { $0.url.path }
         XCTAssertTrue(paths.contains(leftover.path), "bundle-id leftover must be found: \(paths)")
+        if let found = result.files.first(where: { $0.url.path == leftover.path }) {
+            XCTAssertEqual(found.hardLinkCount, 1, "a directory's st_nlink is not a hard-link count")
+            XCTAssertEqual(found.spaceSaved, found.size, "its size must count towards the space freed")
+            XCTAssertTrue(found.isDirectory)
+        }
         XCTAssertFalse(paths.contains(lookalike.path), "an id merely sharing a prefix must not be claimed")
 
         let found = try XCTUnwrap(result.files.first { $0.url.path == leftover.path })

@@ -5,22 +5,29 @@ struct ProcessMonitorView: View {
     @State private var searchText = ""
     @ObservedObject private var monitor = ProcessMonitor.shared
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var network = NetworkMonitor.shared
     @State private var hoveredPID: Int32?
     @State private var selectedPID: Int32?
     @State private var showInspector = false
     @State private var toast: Toast?
+    @FocusState private var searchFocused: Bool
+    /// How many rows the list shows (20 was hard-coded with no way to see more).
+    @AppStorage("activityRowLimit") private var rowLimit = 20
 
     /// With no search text: the top of the current sort. With a search: look through *every*
     /// process (the old code only searched the 150 rows that happened to be on screen).
     private var displayed: [AppProcess] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return Array(monitor.processes.prefix(20)) }
-        let hits = monitor.allProcesses.filter {
+        guard !q.isEmpty else { return Array(monitor.processes.prefix(rowLimit)) }
+        return Array(searchHits(q).prefix(50))
+    }
+
+    private func searchHits(_ q: String) -> [AppProcess] {
+        monitor.allProcesses.filter {
             $0.name.lowercased().contains(q) ||
             "\($0.pid)".contains(q) ||
             $0.user.lowercased().contains(q)
         }
-        return Array(hits.prefix(50))
     }
 
     var body: some View {
@@ -53,15 +60,21 @@ struct ProcessMonitorView: View {
         .onAppear {
             monitor.beginForeground("activity")
             monitor.start()
+            network.beginForeground("activity")
         }
         .onDisappear {
             monitor.endForeground("activity")
+            network.endForeground("activity")
         }
         .onChange(of: settings.sortMode) { _ in monitor.refresh() }
-        .onReceive(monitor.$actionMessage.compactMap { $0 }) { message in
-            let failed = message.hasPrefix("Couldn") || message.contains("won't")
-            toast = failed ? .error(message) : .success(message)
-            monitor.actionMessage = nil
+        .sectionShortcuts(searchFocus: $searchFocused) { monitor.refresh() }
+        .onReceive(monitor.$actionNotice.compactMap { $0 }) { notice in
+            switch notice.kind {
+            case .success: toast = .success(notice.text)
+            case .info:    toast = .info(notice.text)
+            case .error:   toast = .error(notice.text)
+            }
+            monitor.actionNotice = nil
         }
     }
 
@@ -73,7 +86,9 @@ struct ProcessMonitorView: View {
             ProcessInspector(
                 process: process,
                 cpuHistory: monitor.cpuTrend(for: process),
-                ramHistory: monitor.ramTrend(for: process)
+                ramHistory: monitor.ramTrend(for: process),
+                netRate: network.rate(for: process.pid),
+                netAvailable: network.processDataAvailable
             )
         } else if selectedPID != nil {
             VStack(spacing: 10) {
@@ -95,12 +110,19 @@ struct ProcessMonitorView: View {
         HStack(spacing: 16) {
             Text("Activity Monitor")
                 .font(.system(size: 20, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
             if monitor.isRunning {
                 Circle()
                     .fill(Color.green)
                     .frame(width: 8, height: 8)
                     .shadow(color: .green.opacity(0.5), radius: 3)
+                    .accessibilityLabel("Live")
+            } else {
+                Label("Paused", systemImage: "pause.circle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.orange)
             }
 
             Spacer()
@@ -112,11 +134,12 @@ struct ProcessMonitorView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 160)
+            .frame(width: 150)
 
             TextField("Search Processes...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
+                .frame(minWidth: 100, idealWidth: 200, maxWidth: 220)
+                .focused($searchFocused)
 
             HStack(spacing: 8) {
                 Button {
@@ -126,6 +149,7 @@ struct ProcessMonitorView: View {
                 }
                 .buttonStyle(.bordered)
                 .help(monitor.isRunning ? "Pause live updates" : "Resume live updates")
+                .accessibilityLabel(monitor.isRunning ? "Pause live updates" : "Resume live updates")
 
                 Button {
                     monitor.refresh()
@@ -133,7 +157,8 @@ struct ProcessMonitorView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
-                .help("Refresh now")
+                .help("Refresh now (⌘R)")
+                .accessibilityLabel("Refresh")
             }
         }
         .padding(.horizontal, 24)
@@ -150,7 +175,8 @@ struct ProcessMonitorView: View {
                 valueText: String(format: "%.0f", sys.cpuPercent),
                 unit: "% of \(sys.coreCount) cores",
                 color: .blue,
-                history: monitor.systemCPUHistory
+                history: monitor.systemCPUHistory,
+                footnote: String(format: "Load %.2f · %.2f · %.2f", sys.load1, sys.load5, sys.load15)
             )
 
             GaugeCard(
@@ -162,23 +188,34 @@ struct ProcessMonitorView: View {
                 history: monitor.systemMemoryHistory
             )
 
-            GaugeCard(
-                title: "Processes",
-                progress: min(1.0, Double(monitor.allProcesses.count) / 800.0),
-                valueText: "\(monitor.allProcesses.count)",
-                unit: "running",
-                color: .teal,
-                history: []
-            )
+            NetworkCard(network: network)
         }
     }
 
     private var processListSection: some View {
         let rows = displayed
         return VStack(alignment: .leading, spacing: 16) {
-            Text(searchText.isEmpty ? "Top Processes" : "Matching Processes")
-                .font(.headline)
-                .foregroundColor(.secondary)
+            HStack {
+                Text(searchText.isEmpty ? "Top Processes" : "Matching Processes")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+                if !monitor.allProcesses.isEmpty {
+                    Text("· \(monitor.allProcesses.count) running")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+                Spacer()
+                if searchText.isEmpty {
+                    Menu("Show \(rowLimit)") {
+                        ForEach([20, 50, 100, 150], id: \.self) { count in
+                            Button("Top \(count)") { rowLimit = count }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("How many processes to list")
+                }
+            }
 
             if let problem = monitor.pollError, monitor.allProcesses.isEmpty {
                 BannerView(title: "Can't read the process list", subtitle: problem,
@@ -196,6 +233,7 @@ struct ProcessMonitorView: View {
                             cpuHistory: monitor.cpuTrend(for: process),
                             ramHistory: monitor.ramTrend(for: process),
                             isHovered: hoveredPID == process.pid,
+                            isSelected: showInspector && selectedPID == process.pid,
                             onSelect: {
                                 selectedPID = process.pid
                                 withAnimation { showInspector = true }
@@ -203,6 +241,26 @@ struct ProcessMonitorView: View {
                         )
                         .onHover { hovered in
                             hoveredPID = hovered ? process.pid : nil
+                        }
+                        .contextMenu {
+                            Button("Show Details") {
+                                selectedPID = process.pid
+                                withAnimation { showInspector = true }
+                            }
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.selectFile(process.path, inFileViewerRootedAtPath: "")
+                            }
+                            Button("Copy PID") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("\(process.pid)", forType: .string)
+                            }
+                            Button("Copy Path") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(process.path, forType: .string)
+                            }
+                            Divider()
+                            Button("Quit \(process.name)") { monitor.quitProcess(process) }
+                                .disabled(!process.isOwnedByCurrentUser)
                         }
 
                         if process.id != rows.last?.id {
@@ -216,6 +274,16 @@ struct ProcessMonitorView: View {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(Color.primary.opacity(0.1), lineWidth: 1)
                 )
+
+                if !searchText.isEmpty {
+                    let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+                    let total = searchHits(q).count
+                    if total > rows.count {
+                        Text("Showing the first \(rows.count) of \(total) matches — type more to narrow it down.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
         }
     }
@@ -228,6 +296,7 @@ private struct GaugeCard: View {
     let unit: String
     let color: Color
     let history: [Double]
+    var footnote: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -242,11 +311,20 @@ private struct GaugeCard: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
 
             ProgressView(value: min(1.0, max(0.0, progress)), total: 1.0)
                 .tint(color)
                 .scaleEffect(x: 1, y: 0.5, anchor: .center)
+
+            if let footnote = footnote {
+                Text(footnote)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
 
             if history.count >= 2 {
                 SparklineView(data: history, color: color, lineWidth: 1, showFill: false)
@@ -265,11 +343,70 @@ private struct GaugeCard: View {
     }
 }
 
+private struct NetworkCard: View {
+    @ObservedObject var network: NetworkMonitor
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Network")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.secondary)
+
+            if network.systemAvailable {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down").font(.system(size: 11, weight: .bold)).foregroundColor(.teal)
+                        Text(NetworkStats.rateLabel(network.rates.inBytesPerSec))
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold)).foregroundColor(.orange)
+                        Text(NetworkStats.rateLabel(network.rates.outBytesPerSec))
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                }
+                Text("\(NetworkStats.packetLabel(network.rates.inPacketsPerSec)) in · \(NetworkStats.packetLabel(network.rates.outPacketsPerSec)) out")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                if network.downHistory.count >= 2 {
+                    ZStack {
+                        SparklineView(data: network.downHistory, color: .teal, lineWidth: 1, showFill: false)
+                        SparklineView(data: network.upHistory, color: .orange, lineWidth: 1, showFill: false)
+                    }
+                    .frame(height: 20)
+                    .opacity(0.5)
+                }
+            } else {
+                Text("Unavailable")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Text("MacGuard could not read the interface counters (netstat).")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.regularMaterial)
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct ProcessMonitorRow: View {
     let process: AppProcess
     let cpuHistory: [Double]
     let ramHistory: [Double]
     let isHovered: Bool
+    let isSelected: Bool        // the row whose details are open in the inspector
     let onSelect: () -> Void
     
     var body: some View {
@@ -277,17 +414,27 @@ private struct ProcessMonitorRow: View {
             HStack(spacing: 16) {
                 // Icon
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.primary.opacity(0.05))
-                        .frame(width: 32, height: 32)
-                    Text(String(process.name.prefix(1)).uppercased())
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.secondary)
+                    if let icon = AppIconCache.icon(forProcessPath: process.path) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 30, height: 30)
+                    } else {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(width: 32, height: 32)
+                        Text(String(process.name.prefix(1)).uppercased())
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.secondary)
+                    }
                 }
+                .frame(width: 32, height: 32)
                 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(process.name)
                         .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text("PID: \(process.pid)")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
@@ -322,12 +469,15 @@ private struct ProcessMonitorRow: View {
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.secondary)
                     .opacity(isHovered ? 1 : 0)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
+            .background(isSelected ? Color.accentColor.opacity(0.12)
+                                   : (isHovered ? Color.primary.opacity(0.04) : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

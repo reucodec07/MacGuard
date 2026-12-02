@@ -3,6 +3,7 @@ import Foundation
 
 struct MenuBarView: View {
     @ObservedObject var monitor: ProcessMonitor
+    @ObservedObject private var network = NetworkMonitor.shared
     @State private var hoveredProcess: AppProcess?
     
     init(monitor: ProcessMonitor) {
@@ -16,6 +17,8 @@ struct MenuBarView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     statsGrid
+
+                    networkRow
                     
                     processSection
                 }
@@ -52,6 +55,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .help("Open Main Window")
+            .accessibilityLabel("Open main window")
             
             Button {
                 NotificationCenter.default.post(name: .openSettingsWindow, object: nil, userInfo: nil)
@@ -61,6 +65,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(.plain)
             .help("Settings")
+            .accessibilityLabel("Open settings")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -88,6 +93,34 @@ struct MenuBarView: View {
         }
     }
 
+    private var networkRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "network")
+                .font(.system(size: 12))
+                .foregroundColor(.teal)
+            if network.systemAvailable {
+                Label(NetworkStats.rateLabel(network.rates.inBytesPerSec), systemImage: "arrow.down")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Label(NetworkStats.rateLabel(network.rates.outBytesPerSec), systemImage: "arrow.up")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Spacer()
+                Text(NetworkStats.packetLabel(network.rates.inPacketsPerSec + network.rates.outPacketsPerSec))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Network unavailable").font(.system(size: 11)).foregroundColor(.secondary)
+                Spacer()
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .padding(10)
+        .background(.regularMaterial)
+        .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.1), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -105,6 +138,8 @@ struct MenuBarView: View {
                         .foregroundColor(.secondary)
                 }
                 .menuStyle(.borderlessButton)
+                .help("Sort the list")
+                .accessibilityLabel("Sort processes")
             }
             
             VStack(spacing: 8) {
@@ -193,13 +228,21 @@ struct ProcessRow: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.primary.opacity(0.05))
-                    .frame(width: 28, height: 28)
-                Text(String(proc.name.prefix(1)).uppercased())
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.secondary)
+                if let icon = AppIconCache.icon(forProcessPath: proc.path) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 24)
+                } else {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.primary.opacity(0.05))
+                        .frame(width: 28, height: 28)
+                    Text(String(proc.name.prefix(1)).uppercased())
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.secondary)
+                }
             }
+            .frame(width: 28, height: 28)
             
             VStack(alignment: .leading, spacing: 2) {
                 Text(proc.name)
@@ -222,6 +265,7 @@ struct ProcessRow: View {
                 }
                 .buttonStyle(.plain)
                 .help("Quit \(proc.name)")
+                .accessibilityLabel("Quit \(proc.name)")
             } else {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(String(format: "%.1f%%", proc.cpuPercent))
@@ -235,6 +279,19 @@ struct ProcessRow: View {
         .padding(8)
         .background(isHovered ? Color.primary.opacity(0.05) : Color.clear)
         .cornerRadius(8)
+        // The Quit button above only shows on hover, so give keyboard / VoiceOver / right-click users a way in too.
+        .contextMenu {
+            if proc.isOwnedByCurrentUser {
+                Button("Quit \(proc.name)") { ProcessMonitor.shared.quitProcess(proc) }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(proc.name), \(String(format: "%.1f", proc.cpuPercent)) percent CPU, \(Int(proc.memoryMB)) megabytes")
+        .accessibilityActions {
+            if proc.isOwnedByCurrentUser {
+                Button("Quit \(proc.name)") { ProcessMonitor.shared.quitProcess(proc) }
+            }
+        }
     }
 }
 

@@ -11,6 +11,7 @@ struct DiskAnalyzerView: View {
     @State private var selectedItem:       DiskItem?
     @State private var showInspector       = false
     @State private var shimmer             = false
+    @FocusState private var searchFocused: Bool
 
     private let chartLimit = 12
 
@@ -30,22 +31,31 @@ struct DiskAnalyzerView: View {
                         }
                         
                         if showContent {
-                            HStack(alignment: .top, spacing: 20) {
-                                chartPanel
-                                    .frame(maxWidth: .infinity)
-                                listPanel
-                                    .frame(width: 380)
+                            // Side by side when there is room; stacked when the inspector squeezes the
+                            // width (the 380 pt list used to leave the chart ~40 pt with the pane open).
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top, spacing: 20) {
+                                    chartPanel
+                                        .frame(maxWidth: .infinity)
+                                    listPanel
+                                        .frame(width: 380)
+                                }
+                                VStack(alignment: .leading, spacing: 20) {
+                                    chartPanel
+                                    listPanel
+                                }
                             }
                         } else if analyzer.isScanning {
                             scanningState
-                        } else {
+                        } else if analyzer.rootURL != nil {
+                            // (With no folder chosen the welcome hero above is the whole screen; the empty
+                            // tray used to be stacked underneath it saying "Choose a folder" a second time.)
                             emptyState
                         }
                     }
                     .padding(24)
                 }
             }
-            .blur(radius: showInspector ? 2 : 0)
             
             InspectorPane(title: "Disk Item Details", isPresented: $showInspector) {
                 Group {
@@ -74,6 +84,9 @@ struct DiskAnalyzerView: View {
             CleanupView(engine: cleanupEngine) {
                 showCleanup = false
             }
+        }
+        .sectionShortcuts(searchFocus: $searchFocused) {
+            if !analyzer.isScanning { analyzer.rescan() }
         }
         // Sizes shown here are stale once Smart Cleanup removed things — refresh them.
         .onChange(of: showCleanup) { isOpen in
@@ -112,20 +125,20 @@ struct DiskAnalyzerView: View {
                     .controlSize(.small)
             }
             
-            if !analyzer.isScanning && !analyzer.items.isEmpty {
+            if !analyzer.isScanning {
+                // Works without scanning a folder first: it also looks in the usual places for caches, logs,
+                // cookies, build products and old installers. With a scan on screen it classifies that too.
                 Button {
-                    cleanupEngine.analyse(
-                        rootURL:  analyzer.rootURL ?? FileManager.default.homeDirectoryForCurrentUser,
-                        allItems: analyzer.items,
-                        apiKey:   SettingsManager.shared.apiKeyForUse()
-                    )
-                    showCleanup = true
+                    startCleanup()
                 } label: {
-                    Label("Smart Cleanup", systemImage: "wand.and.sparkles")
+                    Label(analyzer.items.isEmpty ? "Clean Junk" : "Smart Cleanup", systemImage: "wand.and.sparkles")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(.teal)
+                .help(analyzer.items.isEmpty
+                      ? "Find caches, logs, cookies, build products and old installers to remove"
+                      : "Review this folder's contents plus the usual junk places")
             }
 
             Button {
@@ -134,13 +147,23 @@ struct DiskAnalyzerView: View {
                 Image(systemName: "folder.badge.plus")
             }
             .buttonStyle(.bordered)
-            .help("Choose Folder")
+            .help("Choose a folder to scan…")
+            .accessibilityLabel("Choose folder")
 
             locationMenu
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
         .background(.regularMaterial)
+    }
+
+    private func startCleanup() {
+        cleanupEngine.analyse(
+            rootURL:  analyzer.rootURL ?? FileManager.default.homeDirectoryForCurrentUser,
+            allItems: analyzer.items,
+            apiKey:   SettingsManager.shared.apiKeyForUse()
+        )
+        showCleanup = true
     }
 
     private var locationMenu: some View {
@@ -157,6 +180,8 @@ struct DiskAnalyzerView: View {
         }
         .menuStyle(.borderlessButton)
         .frame(width: 20)
+        .help("Quick scan: Home, Downloads, Documents…")
+        .accessibilityLabel("Quick scan locations")
     }
 
     private var breadcrumbOrTitle: some View {
@@ -188,11 +213,16 @@ struct DiskAnalyzerView: View {
 
     private func volumeVaultHero(for url: URL) -> some View {
         let attrs   = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
-        let total   = attrs?[.systemSize]     as? Int64 ?? 1
-        let free    = attrs?[.systemFreeSize] as? Int64 ?? 0
+        let totalOpt = (attrs?[.systemSize]     as? NSNumber)?.int64Value
+        let freeOpt  = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+        // If the volume can't be queried (unmounted, no permission) say so instead of drawing a "100% used,
+        // 0 B available" gauge that looks like a real, alarming reading.
+        let volumeKnown = (totalOpt ?? 0) > 0 && freeOpt != nil
+        let total   = max(1, totalOpt ?? 1)
+        let free    = min(max(0, freeOpt ?? 0), total)
         let used    = total - free
-        let pctUsed = Double(used) / Double(max(1, total))
-        let pctThis = analyzer.totalSize > 0 ? Double(analyzer.totalSize) / Double(max(1, total)) : 0.0
+        let pctUsed = volumeKnown ? min(1, max(0, Double(used) / Double(total))) : 0.0
+        let pctThis = (volumeKnown && analyzer.totalSize > 0) ? min(1, Double(analyzer.totalSize) / Double(total)) : 0.0
 
         return VStack(spacing: 20) {
             HStack(spacing: 32) {
@@ -210,7 +240,7 @@ struct DiskAnalyzerView: View {
                         .shadow(color: .teal.opacity(0.3), radius: 5)
                     
                     VStack(spacing: 2) {
-                        Text("\(Int(pctUsed * 100))%")
+                        Text(volumeKnown ? "\(Int(pctUsed * 100))%" : "—")
                             .font(.system(size: 28, weight: .bold, design: .rounded))
                         Text("TOTAL USED")
                             .font(.system(size: 9, weight: .bold))
@@ -231,7 +261,7 @@ struct DiskAnalyzerView: View {
                     
                     HStack(spacing: 20) {
                         VaultStat(label: "FOLDER SIZE", value: DiskItem.formatSize(analyzer.totalSize), color: .teal)
-                        VaultStat(label: "AVAILABLE", value: DiskItem.formatSize(free), color: .blue)
+                        VaultStat(label: "AVAILABLE", value: volumeKnown ? DiskItem.formatSize(free) : "—", color: .blue)
                     }
                 }
                 
@@ -313,8 +343,61 @@ struct DiskAnalyzerView: View {
             .buttonStyle(.borderedProminent)
             .tint(.teal)
             .controlSize(.large)
+
+            Button {
+                startCleanup()
+            } label: {
+                Label("Find junk files — caches, cookies, logs…", systemImage: "wand.and.sparkles")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .help("Looks in the usual places; nothing is removed until you confirm")
+
+            // The quick scans used to hide behind an unlabelled "…" button in the toolbar.
+            VStack(spacing: 8) {
+                Text("or scan a common location")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    ForEach(quickScanTargets, id: \.0) { name, url in
+                        Button(name) { analyzer.scan(url) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, minHeight: 400)
+    }
+
+    private var quickScanTargets: [(String, URL)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            ("Home", home),
+            ("Downloads", home.appendingPathComponent("Downloads")),
+            ("Documents", home.appendingPathComponent("Documents")),
+            ("Desktop", home.appendingPathComponent("Desktop")),
+            ("~/Library", home.appendingPathComponent("Library")),
+            ("/Applications", URL(fileURLWithPath: "/Applications")),
+        ]
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for item: DiskItem) -> some View {
+        if item.isDir && !item.isPackage && !item.isPending {
+            Button("Drill Down") { analyzer.drillDown(into: item) }
+        }
+        Button("Show Details") {
+            selectedItem = item
+            showInspector = true
+        }
+        Button("Reveal in Finder") {
+            NSWorkspace.shared.selectFile(item.url.path, inFileViewerRootedAtPath: "")
+        }
+        Button("Copy Path") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(item.url.path, forType: .string)
+        }
     }
 
     // MARK: - Panels
@@ -343,6 +426,7 @@ struct DiskAnalyzerView: View {
                         showInspector = true
                     }
                     .onHover { hoveredID = $0 ? item.id : nil }
+                    .contextMenu { itemContextMenu(for: item) }
                 }
                 
                 if analyzer.items.count > chartLimit {
@@ -370,6 +454,7 @@ struct DiskAnalyzerView: View {
                 TextField("Filter...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 120)
+                    .focused($searchFocused)
             }
             
             VStack(spacing: 0) {
@@ -378,17 +463,43 @@ struct DiskAnalyzerView: View {
                     return item.name.lowercased().contains(searchText.lowercased())
                 }
                 
+                if displayed.isEmpty {
+                    Text(searchText.isEmpty ? "Nothing in this folder." : "No items match “\(searchText)”.")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(24)
+                }
+
                 ForEach(displayed.prefix(50)) { item in
                     DiskItemRow(item: item, total: analyzer.totalSize)
                         .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        // The double-click must be declared first, or the single-click swallows it.
+                        .onTapGesture(count: 2) {
+                            if item.isDir && !item.isPackage && !item.isPending { analyzer.drillDown(into: item) }
+                        }
                         .onTapGesture {
                             selectedItem = item
                             showInspector = true
                         }
+                        .contextMenu { itemContextMenu(for: item) }
+                        .help(item.isDir && !item.isPackage ? "Double-click to open this folder" : item.url.path)
                     
                     if item.id != displayed.prefix(50).last?.id {
                         Divider().padding(.leading, 56)
                     }
+                }
+
+                // The list stops at 50 rows — say so, otherwise big folders look like they have 50 items.
+                if displayed.count > 50 {
+                    Divider()
+                    Text("Showing the largest 50 of \(displayed.count) items. Use the filter to find others.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(10)
                 }
             }
             .background(.regularMaterial)
@@ -413,7 +524,7 @@ struct DiskAnalyzerView: View {
             Image(systemName: "tray")
                 .font(.system(size: 64))
                 .foregroundColor(.secondary.opacity(0.1))
-            Text(analyzer.rootURL == nil ? "Choose a folder to begin" : "No content found")
+            Text(emptyTitle)
                 .font(.headline)
                 .foregroundColor(.secondary)
             if analyzer.rootURL != nil && !analyzer.progress.isEmpty {
@@ -429,8 +540,19 @@ struct DiskAnalyzerView: View {
                 }
                 .buttonStyle(.bordered)
             }
+            if analyzer.progress == "Cancelled" {
+                Button("Scan Again") { analyzer.rescan() }
+                    .buttonStyle(.bordered)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 400)
+    }
+
+    /// A cancelled scan or an unreadable folder used to be reported as "No content found".
+    private var emptyTitle: String {
+        if analyzer.progress == "Cancelled" { return "Scan cancelled" }
+        if analyzer.progress.hasPrefix("Cannot read") { return "Can't open this folder" }
+        return "This folder is empty"
     }
 }
 
@@ -572,44 +694,6 @@ struct ChartBar: View {
 
 // MARK: — Pending Summary Bar (replaces individual pending bars in chart)
 
-struct PendingSummaryBar: View {
-    let count:   Int
-    let shimmer: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "hourglass")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .frame(width: 14)
-
-            Text("\(count) folder\(count == 1 ? "" : "s") sizing…")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .frame(width: 130, alignment: .leading)
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.secondary.opacity(0.08))
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.secondary.opacity(shimmer ? 0.22 : 0.1))
-                        .frame(width: geo.size.width * (shimmer ? 0.6 : 0.2))
-                        .animation(
-                            .easeInOut(duration: 0.85).repeatForever(autoreverses: true),
-                            value: shimmer
-                        )
-                }
-            }
-            .frame(height: 16)
-
-            Spacer()
-                .frame(width: 100)   // aligns with size/percent columns
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-    }
-}
 
 // MARK: — Other Bar
 
@@ -786,6 +870,7 @@ struct BreadcrumbBar: View {
                 }
                 .buttonStyle(.plain)
                 .help("Go up one level")
+                .accessibilityLabel("Go up one level")
             }
 
             // Pill container for the path
@@ -811,6 +896,7 @@ struct BreadcrumbBar: View {
                     }
                     .buttonStyle(.plain)
                     .help("Jump to parent folder")
+                    .accessibilityLabel("Jump to parent folder")
 
                     SeparatorChevron()
                 }

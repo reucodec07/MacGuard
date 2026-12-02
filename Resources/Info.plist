@@ -29,6 +29,9 @@
     <!-- Menu-bar app: no Dock icon until a window is opened (the app flips to .regular itself). -->
     <key>LSUIElement</key>
     <true/>
+    <!-- Shown by macOS the first time MacGuard asks System Events for your "Open at Login" apps. -->
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MacGuard asks System Events for the apps that open when you log in, so it can list them next to your other startup items and let you remove them.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

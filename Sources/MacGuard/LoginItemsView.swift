@@ -48,6 +48,7 @@ struct LoginItemsView: View {
     @State private var pendingToggle: LoginItem?
     @State private var pendingRemove: LoginItem?
     @State private var pendingBulkDisable = false
+    @FocusState private var searchFocused: Bool
 
     /// The rows currently ticked in the list, resolved against live data.
     private var selectedItems: [LoginItem] {
@@ -83,6 +84,9 @@ struct LoginItemsView: View {
                     if manager.needsFDA && !manager.isLoading {
                         fdaBanner.padding(12)
                     }
+                    if manager.classicUnavailable && !manager.isLoading {
+                        automationBanner.padding(.horizontal, 12).padding(.bottom, 12)
+                    }
                     
                     mainList
                     
@@ -110,6 +114,12 @@ struct LoginItemsView: View {
         .onAppear {
             if !manager.hasLoadedOnce && !manager.isLoading { manager.refresh() }
         }
+        .sectionShortcuts(searchFocus: $searchFocused) { manager.refresh() }
+        // Ticked rows that are no longer visible (other filter, search text, item gone after a refresh) must not
+        // stay selected: "Disable Selected" would act on rows the user can't see.
+        .onChange(of: filter)       { _ in pruneSelection() }
+        .onChange(of: searchText)   { _ in pruneSelection() }
+        .onChange(of: manager.items) { _ in pruneSelection() }
         // Disable confirmation — previously `pendingToggle` was set but nothing ever presented it,
         // so switching an item off silently did nothing.
         .confirmationDialog(
@@ -129,17 +139,22 @@ struct LoginItemsView: View {
         }
         // Remove confirmation — likewise never presented before.
         .confirmationDialog(
-            "Remove this startup item?",
+            pendingRemove?.isClassicLoginItem == true ? "Remove from Login Items?" : "Remove this startup item?",
             isPresented: Binding(get: { pendingRemove != nil }, set: { if !$0 { pendingRemove = nil } }),
             titleVisibility: .visible,
             presenting: pendingRemove
         ) { item in
-            Button("Delete \(item.plistFileName)", role: .destructive) {
+            Button(item.isClassicLoginItem ? "Remove \(item.displayName) from Login Items" : "Delete \(item.plistFileName)",
+                   role: .destructive) {
                 manager.remove(item) { ok, msg in showFeedback(msg, success: ok) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("This unloads \(item.displayName) and permanently deletes its launchd plist. \(item.type.requiresAdmin ? "Administrator password required." : "")")
+            if item.isClassicLoginItem {
+                Text("\(item.displayName) will no longer open when you log in. The app itself is not deleted, and you can add it back in System Settings ▸ General ▸ Login Items.")
+            } else {
+                Text("This unloads \(item.displayName) and permanently deletes its launchd plist. \(item.type.requiresAdmin || !(item.plistURL.map { FileManager.default.isDeletableFile(atPath: $0.path) } ?? true) ? "Administrator password required." : "")")
+            }
         }
         .confirmationDialog(
             "Disable \(multiSelection.count) selected items?",
@@ -156,8 +171,16 @@ struct LoginItemsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Root-level daemons in the selection are handled with a single password prompt.")
+            Text("Root-level daemons in the selection are handled with a single password prompt."
+                 + (selectedItems.contains { $0.isClassicLoginItem }
+                    ? " Apps that open at login are taken off that list (the apps stay installed)." : ""))
         }
+    }
+
+    private func pruneSelection() {
+        let visible = Set(filtered.map(\.id))
+        let kept = multiSelection.filter { visible.contains($0.id) }
+        if kept.count != multiSelection.count { multiSelection = kept }
     }
 
     private func showFeedback(_ msg: String, success: Bool) {
@@ -196,18 +219,12 @@ struct LoginItemsView: View {
 
     private var toolbar: some View {
         HStack {
-            Picker("", selection: $filter) {
-                ForEach(LoginItemFilter.allCases, id: \.self) { f in
-                    Text(f.rawValue).tag(f)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 200)
-            
+            // (The segmented filter that used to sit here duplicated the sidebar and, with the inspector
+            // open, did not fit.)
             TextField("Search Login Items...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
+                .frame(minWidth: 120, idealWidth: 220, maxWidth: 280)
+                .focused($searchFocused)
             
             Spacer()
             
@@ -216,30 +233,56 @@ struct LoginItemsView: View {
             }
             .buttonStyle(.bordered)
             .disabled(manager.isLoading)
+            .help("Refresh (⌘R)")
+            .accessibilityLabel("Refresh login items")
         }
         .padding(12)
         .background(.regularMaterial)
     }
 
+    @ViewBuilder
     private var mainList: some View {
-        List(filtered, selection: $multiSelection) { item in
-            LoginItemRow(item: item) {
-                selectedItem = item
-                isInspectorPresented = true
-            } onToggle: {
-                // Items registered by their own app (no plist) cannot be switched by MacGuard — skip the
-                // "are you sure?" dialog and go straight to the explanation / System Settings.
-                if item.isEnabled && item.plistURL != nil { pendingToggle = item }
-                else {
-                    manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
+        if !manager.hasLoadedOnce {
+            // First load: the list used to sit there blank, with only a tiny spinner in the sidebar corner.
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Reading startup items…")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if filtered.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: searchText.isEmpty ? "checkmark.circle" : "magnifyingglass")
+                    .font(.system(size: 40))
+                    .foregroundColor(.secondary.opacity(0.4))
+                Text(searchText.isEmpty ? "Nothing in this category" : "No items match “\(searchText)”")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(filtered, selection: $multiSelection) { item in
+                LoginItemRow(item: item) {
+                    selectedItem = item
+                    isInspectorPresented = true
+                } onToggle: {
+                    // "Open at Login" apps have no off switch: turning one off removes it from the list — confirm that.
+                    // Other items registered by their own app (no plist) cannot be switched by MacGuard — skip
+                    // the "are you sure?" dialog and go straight to the explanation / System Settings.
+                    if item.isClassicLoginItem { pendingRemove = item }
+                    else if item.isEnabled && item.plistURL != nil { pendingToggle = item }
+                    else {
+                        manager.toggle(item) { ok, msg in showFeedback(msg, success: ok) }
+                    }
                 }
+                .contextMenu {
+                    contextMenu(for: item)
+                }
+                .tag(item)
             }
-            .contextMenu {
-                contextMenu(for: item)
-            }
-            .tag(item)
+            .listStyle(.inset)
         }
-        .listStyle(.inset)
     }
 
     private var batchActionsBar: some View {
@@ -266,10 +309,22 @@ struct LoginItemsView: View {
         .overlay(Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1), alignment: .top)
     }
 
+    private var automationBanner: some View {
+        BannerView(
+            title: "Apps that open at login aren't shown",
+            subtitle: "MacGuard reads that list through System Events. If macOS asked, choose Allow — or enable MacGuard under Privacy & Security ▸ Automation, then refresh.",
+            style: .info,
+            actionLabel: "Open Settings",
+            action: {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!)
+            }
+        )
+    }
+
     private var fdaBanner: some View {
         BannerView(
             title: "Limited login-item details",
-            subtitle: "macOS shares the full Background Task Management list only with Full Disk Access. MacGuard still lists everything in the launchd folders.",
+            subtitle: "MacGuard could not read macOS's Background Task Management list (it may need Full Disk Access or administrator rights). Everything in the launchd folders and your “Open at Login” apps is still listed.",
             style: .warning,
             actionLabel: "Open Settings",
             action: {
@@ -285,12 +340,16 @@ struct LoginItemsView: View {
                 withAnimation { isInspectorPresented = true }
             }
             Divider()
-            Button("Reveal in Finder") { manager.revealInFinder(item) }
+            if item.plistURL != nil {
+                Button("Reveal in Finder") { manager.revealInFinder(item) }
+            }
             if item.associatedApp != nil {
                 Button("Reveal App in Finder") { manager.revealAppInFinder(item) }
             }
             Divider()
-            Button("Remove...") { pendingRemove = item }
+            // Items an app registered itself (no plist, not an "Open at Login" entry) cannot be removed from here.
+            Button(item.isClassicLoginItem ? "Remove from Login Items…" : "Remove…") { pendingRemove = item }
+                .disabled(item.plistURL == nil && !item.isClassicLoginItem)
         }
     }
 }
@@ -329,6 +388,8 @@ struct SidebarRow: View {
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: action)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
@@ -345,7 +406,7 @@ struct LoginItemRow: View {
                     .fill(item.type.color.opacity(0.1))
                     .frame(width: 40, height: 40)
                 if let appURL = item.associatedApp {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                    Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                         .resizable().scaledToFit().frame(width: 30, height: 30)
                 } else {
                     Image(systemName: item.type.icon).foregroundColor(item.type.color)
@@ -354,26 +415,33 @@ struct LoginItemRow: View {
             
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text(item.displayName).fontWeight(.medium)
+                    Text(item.displayName).fontWeight(.medium).lineLimit(1)
                     if item.type.requiresAdmin {
                         Image(systemName: "lock.fill").font(.system(size: 9)).foregroundColor(.secondary)
                     }
                 }
-                Text(item.identifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                Text(item.displayIdentifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
             
             Spacer()
             
-            if hovered {
-                Button(action: onSelect) {
-                    Image(systemName: "info.circle")
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
+            // Always in the view tree (just invisible until hover) so keyboard and VoiceOver users can reach it —
+            // a button that only exists while the mouse is over the row is unreachable for them.
+            Button(action: onSelect) {
+                Image(systemName: "info.circle")
+                    .foregroundColor(.secondary)
             }
+            .buttonStyle(.plain)
+            .opacity(hovered ? 1 : 0)
+            .help("Show details")
+            .accessibilityLabel("Show details for \(item.displayName)")
             
             Toggle("", isOn: Binding(get: { item.isEnabled }, set: { _ in onToggle() }))
                 .toggleStyle(.switch).controlSize(.small)
+                .labelsHidden()
+                .help(item.isClassicLoginItem ? "Remove from Login Items"
+                      : (item.isEnabled ? "Turn off at startup" : "Turn on at startup"))
+                .accessibilityLabel("\(item.displayName) starts automatically")
         }
         .padding(.vertical, 4)
         .onHover { hovered = $0 }
@@ -389,7 +457,7 @@ struct LoginItemInspector: View {
             
             VStack(alignment: .leading, spacing: 10) {
                 Text("Details").font(.caption.bold())
-                InfoRow(label: "Identifier", value: item.identifier)
+                InfoRow(label: "Identifier", value: item.displayIdentifier)
                 InfoRow(label: "Type", value: item.type.displayName)
                 InfoRow(label: "Scope", value: item.startupScope)
             }
@@ -412,7 +480,25 @@ struct LoginItemInspector: View {
                         .padding(8)
                         .background(Color.primary.opacity(0.05))
                         .cornerRadius(6)
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([plist])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
+            }
+
+            if let app = item.associatedApp {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([app])
+                } label: {
+                    Label("Reveal \(app.deletingPathExtension().lastPathComponent) in Finder", systemImage: "app")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
             
             Spacer()
@@ -426,7 +512,7 @@ struct LoginItemInspector: View {
                     .fill(item.type.color.opacity(0.1))
                     .frame(width: 56, height: 56)
                 if let appURL = item.associatedApp {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
+                    Image(nsImage: AppIconCache.icon(forFile: appURL.path))
                         .resizable().scaledToFit().frame(width: 40, height: 40)
                 } else {
                     Image(systemName: item.type.icon).font(.system(size: 24)).foregroundColor(item.type.color)
@@ -470,36 +556,4 @@ extension LoginItemsManager {
         .frame(width: 800, height: 600)
 }
 
-// MARK: — Filter Row
-struct FilterRow: View {
-    let label:      String
-    let icon:       String
-    let color:      Color
-    let count:      Int
-    let isSelected: Bool
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundColor(isSelected ? .white : color)
-                .frame(width: 16)
-            Text(label)
-                .fontWeight(isSelected ? .semibold : .regular)
-                .foregroundColor(isSelected ? .white : .primary)
-            Spacer()
-            if count > 0 {
-                Text("\(count)")
-                    .font(.caption)
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .background(isSelected ? Color.white.opacity(0.25) : Color.secondary.opacity(0.15))
-                    .foregroundColor(isSelected ? .white : .secondary)
-                    .clipShape(Capsule())
-            }
-        }
-        .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(isSelected ? Color.accentColor : Color.clear)
-        .cornerRadius(6)
-        .padding(.horizontal, 6)
-        .contentShape(Rectangle())
-    }
-}

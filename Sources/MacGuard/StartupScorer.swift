@@ -146,8 +146,10 @@ class StartupScorer: ObservableObject {
         let cpuPts = min(40.0, process.cpuPercent * 0.4)
         let memPts = min(20.0, process.memoryMB * 0.04)
 
-        // Weighted blend: 60% heuristic structural factors + 40% live behaviour
-        let blended = Int(Double(h.numeric) * 0.6 + (cpuPts + memPts) * 1.0)
+        // Weighted blend: 60% heuristic structural factors + live behaviour — but never *below* the static
+        // score. A resident, idle item used to lose 40% of its structural impact the moment its process
+        // appeared (an 80 "critical" daemon read 48 "medium" while running), so scores jumped down on launch.
+        let blended = max(h.numeric, Int(Double(h.numeric) * 0.6 + (cpuPts + memPts) * 1.0))
         let clamped = max(0, min(100, blended))
 
         var liveFactors = [String]()

@@ -29,6 +29,8 @@ struct AppBundle: Identifiable, Hashable {
     var appSize:           Int64
     let isTranslocated:    Bool
     let isOnReadOnlyVolume: Bool
+    /// CFBundleName / CFBundleDisplayName / CFBundleExecutable — other names the app's data may use.
+    var alternateNames:    [String] = []
     static func == (l: AppBundle, r: AppBundle) -> Bool { l.id == r.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
@@ -50,6 +52,8 @@ struct RelatedFile: Identifiable {
     let isICloudEvicted: Bool
     let canDeleteWithoutAdmin: Bool
     let strength:       MatchStrength
+    /// Decided once during the scan. (It used to hit the disk on every redraw of every row.)
+    let isDirectory:    Bool
 
     var label:     String { url.lastPathComponent }
     var sizeLabel: String { RelatedFile.formatSize(size) }
@@ -62,11 +66,6 @@ struct RelatedFile: Identifiable {
     var isLaunchService: Bool { deletability == .launchService }
     // Hard-linked files: deleting one path frees nothing if other links exist
     var spaceSaved:      Int64 { hardLinkCount > 1 ? 0 : size }
-
-    var isDirectory: Bool {
-        !isSymlink &&
-        ((try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
-    }
 
     static func formatSize(_ bytes: Int64) -> String {
         if bytes <= 0            { return "—" }
@@ -85,6 +84,21 @@ enum FileProbe {
         guard lstat(path, &st) == 0 else { return (false, false, 0) }
         let isLink = (st.st_mode & S_IFMT) == S_IFLNK
         return (true, isLink, Int(st.st_nlink))
+    }
+
+    /// Does MacGuard have Full Disk Access? Probed by opening the per-user TCC database, which macOS only
+    /// lets Full-Disk-Access apps read. `nil` = can't tell (file missing).
+    static func hasFullDiskAccess() -> Bool? {
+        let fd = open(NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+        if fd >= 0 { close(fd); return true }
+        if errno == EPERM || errno == EACCES { return false }
+        return nil
+    }
+
+    /// True for a real directory; a symlink to one is NOT (it is removed as a link, never followed).
+    static func isRealDirectory(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
     /// realpath() resolves the bind-mount macOS uses for Gatekeeper App Translocation.
@@ -151,33 +165,6 @@ private final class ScanState {
 
 enum LeftoverScanner {
 
-    private static let userLocations = [
-        "Library/Application Support", "Library/Caches",
-        "Library/Preferences",         "Library/Logs",
-        "Library/Containers",          "Library/Group Containers",
-        "Library/Cookies",             "Library/Saved Application State",
-        "Library/WebKit",              "Library/HTTPStorages",
-        "Library/Application Scripts", "Library/LaunchAgents",
-        "Library/Preferences/ByHost",  "Library/PreferencePanes",
-        "Library/QuickLook",           "Library/Internet Plug-Ins",
-        "Library/Screen Savers",       "Library/Services",
-        "Library/Logs/DiagnosticReports",
-        "Library/Mail/Bundles",
-        "Library/Automator",
-        "Library/Fonts",
-        "Library/PDF Services",
-    ]
-
-    private static let systemLocations = [
-        "/Library/Application Support",  "/Library/Caches",
-        "/Library/Preferences",          "/Library/Logs",
-        "/Library/LaunchAgents",         "/Library/LaunchDaemons",
-        "/Library/PrivilegedHelperTools", "/Library/Extensions",
-        "/Library/PreferencePanes",      "/Library/Fonts",
-        "/Library/Logs/DiagnosticReports",
-        "/Library/Security/SecurityAgentPlugins",
-    ]
-
     // Only do pkgutil --file-info cross-reference for these paths (expensive)
     private static let sharedLibPaths = ["/Library/Frameworks", "/Library/ColorSync", "/Library/Fonts"]
 
@@ -185,7 +172,8 @@ enum LeftoverScanner {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let scanBase = app.realPath
-        let matcher = LeftoverMatcher(appName: app.name, bundleID: app.bundleID, installedBundleIDs: installedBundleIDs)
+        let matcher = LeftoverMatcher(appName: app.name, bundleID: app.bundleID,
+                                      installedBundleIDs: installedBundleIDs, alternateNames: app.alternateNames)
         let state = ScanState()
         var result = LeftoverScanResult()
 
@@ -198,35 +186,41 @@ enum LeftoverScanner {
          .first { fm.fileExists(atPath: $0.path) }
 
         // Layer 1: directory scan of the usual Library locations (one level, strict name matching)
-        var locations = userLocations.map { "\(home)/\($0)" } + systemLocations
+        var locations = LeftoverLayout.userLocations.map { "\(home)/\($0)" } + LeftoverLayout.systemLocations
         // Per-user temp/cache dirs (…/var/folders/xx/yyyy/{C,T}) — found via getconf, not a blind mdfind.
         for key in ["DARWIN_USER_CACHE_DIR", "DARWIN_USER_TEMP_DIR"] {
             let out = await ProcessRunner.shared.run("/usr/bin/getconf", [key], timeout: 5).stdout
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if out.hasPrefix("/") { locations.append(out) }
         }
-        for loc in locations {
-            let source = loc.hasPrefix(home) ? "~/Library" : (loc.hasPrefix("/private/var/folders") || loc.hasPrefix("/var/folders") ? "Temp Cache" : "/Library")
-            guard let items = try? fm.contentsOfDirectory(atPath: loc) else { continue }
-            for name in items {
-                guard let strength = matcher.strength(of: name) else { continue }
-                await consider(URL(fileURLWithPath: loc).appendingPathComponent(name), source: source,
-                               strength: strength, app: app, home: home, state: state)
-            }
+        let candidates = LeftoverLayout.directoryCandidates(
+            matcher: matcher, locations: locations, home: home,
+            listDirectory: { try? fm.contentsOfDirectory(atPath: $0) },
+            isRealDirectory: { FileProbe.isRealDirectory($0) })
+        for candidate in candidates {
+            if Task.isCancelled { return result }
+            await consider(URL(fileURLWithPath: candidate.path), source: candidate.source,
+                           strength: candidate.strength, app: app, home: home, state: state)
         }
 
         // Layer 2: Spotlight name search (finds things in unusual sub-folders), same strict matcher
         for base in ["\(home)/Library", "/Library"] {
+            if Task.isCancelled { return result }
             let stdout = await ProcessRunner.shared.run("/usr/bin/mdfind", ["-onlyin", base, "-name", app.name], timeout: 20).stdout
             for p in stdout.nonEmptyLines {
                 let url = URL(fileURLWithPath: p)
                 guard let strength = matcher.strength(of: url.lastPathComponent) else { continue }
-                await consider(url, source: "Spotlight", strength: strength, app: app, home: home, state: state)
+                // Whatever Spotlight finds beyond the standard folders (layer 1) sits somewhere unusual — e.g. a
+                // "Slack" folder inside *another* app's container. A name alone must not pre-tick that: only
+                // an id-based match is trusted, everything else starts unticked.
+                let graded: MatchStrength = strength == .bundleID ? .bundleID : .namePrefix
+                await consider(url, source: "Spotlight", strength: graded, app: app, home: home, state: state)
             }
         }
 
         // Layer 3: installer receipts
         let bid = app.bundleID.lowercased()
+        if Task.isCancelled { return result }
         if bid.count >= 5, bid.contains(".") {
             let allPkgs = await ProcessRunner.shared.run("/usr/sbin/pkgutil", ["--pkgs"], timeout: 20).stdout.nonEmptyLines
             let owned = allPkgs.filter { $0.lowercased() == bid || $0.lowercased().hasPrefix(bid + ".") }
@@ -291,16 +285,21 @@ enum LeftoverScanner {
             deletability = .needsAdmin
         }
 
+        let isDir = FileProbe.isRealDirectory(path)
         state.found.append(RelatedFile(
             url:                   url,
             size:                  await FileProbe.size(of: path),
             source:                source,
             deletability:          deletability,
             isSymlink:             info.isSymlink,
-            hardLinkCount:         info.nlink,
+            // st_nlink of a DIRECTORY is its sub-folder count + 2, not a hard-link count. Using it as one made
+            // every folder "hard-linked" — its size was left out of "space to be freed" and the pre-flight
+            // check warned about it.
+            hardLinkCount:         isDir ? 1 : info.nlink,
             isICloudEvicted:       isCloud,
             canDeleteWithoutAdmin: FileManager.default.isDeletableFile(atPath: path),
-            strength:              strength
+            strength:              strength,
+            isDirectory:           isDir
         ))
     }
 
@@ -384,16 +383,27 @@ class AppUninstaller: ObservableObject {
     @Published var isScanning             = false
     @Published var isFindingFiles         = false
     @Published var isUninstalling         = false
+    /// Summary of the *selected app's* leftovers (detail pane).
     @Published var statusMessage          = ""
+    /// Status of the app list on the left ("124 apps found"). It used to share `statusMessage`, so picking an
+    /// app replaced it with "12 files · 1.2 GB to free" and a rescan overwrote the detail pane's summary.
+    @Published var listStatus             = ""
     @Published var vendorUninstallerURL:  URL?
     @Published var advisoryWarnings:      [String]         = []
     @Published var preflightIssues:       [PreflightIssue] = []
     /// Files the user (or the matcher, for weak matches) chose NOT to delete.
     @Published var excluded:              Set<UUID>        = []
+    /// MacGuard has no Full Disk Access: macOS then hides / protects other apps' containers and data.
+    @Published var lacksFullDiskAccess    = false
+    /// The last uninstall left things behind; the usual cause on macOS 13+ is a missing privacy permission.
+    @Published var privacyHelpSuggested   = false
+    /// Sizes of the listed apps are still being measured (a size of 0 means "not yet" only while this is true).
+    @Published var isSizingApps           = false
 
     private var scanGeneration = 0
     private var fileScanGeneration = 0
     private var foundPkgIDs: [String] = []
+    private var leftoverScanTask: Task<Void, Never>?
 
     // MARK: — Selection
 
@@ -412,21 +422,31 @@ class AppUninstaller: ObservableObject {
 
     // MARK: — Scan installed apps
 
+    func refreshPrivacyStatus() {
+        lacksFullDiskAccess = FileProbe.hasFullDiskAccess() == false
+    }
+
     func scanApps() {
+        refreshPrivacyStatus()
         guard !isScanning else { return }
         isScanning    = true
-        statusMessage = "Scanning applications…"
+        listStatus    = "Scanning applications…"
         scanGeneration += 1
         let gen = scanGeneration
 
         Task { [weak self] in
-            let apps = await AppUninstaller.listInstalledApps()
+            var apps = await AppUninstaller.listInstalledApps()
             guard let self = self, gen == self.scanGeneration else { return }
+            // Keep the sizes we already know, so a rescan doesn't blank every row to "Calculating size…".
+            let known = Dictionary(self.installedApps.map { ($0.id, $0.appSize) }, uniquingKeysWith: { a, _ in a })
+            for i in apps.indices { if let s = known[apps[i].id], s > 0 { apps[i].appSize = s } }
             self.installedApps = apps
             self.isScanning    = false
-            self.statusMessage = "\(apps.count) apps found"
+            self.reconcileSelection(with: apps)
+            self.listStatus    = "\(apps.count) apps found"
 
             // Sizes arrive afterwards (in bounded parallel batches) so the list appears immediately.
+            self.isSizingApps = true
             var index = 0
             let batchSize = 8
             while index < apps.count {
@@ -445,9 +465,29 @@ class AppUninstaller: ObservableObject {
                     if let idx = self.installedApps.firstIndex(where: { $0.id == id }) {
                         self.installedApps[idx].appSize = size
                     }
-                    if self.selectedApp?.id == id { self.selectedApp?.appSize = size }
+                    if self.selectedApp?.id == id {
+                        self.selectedApp?.appSize = size
+                        if !self.isFindingFiles, let sel = self.selectedApp, !self.relatedFiles.isEmpty { self.updateStatusMessage(for: sel) }
+                    }
                 }
             }
+            self.isSizingApps = false
+        }
+    }
+
+    /// After a rescan: point the selection at the fresh copy of the app, or drop it if the app is gone
+    /// (uninstalled from Finder meanwhile) — the detail pane used to keep offering to uninstall a ghost.
+    private func reconcileSelection(with apps: [AppBundle]) {
+        guard let sel = selectedApp, !isUninstalling else { return }
+        if let fresh = apps.first(where: { $0.id == sel.id }) {
+            selectedApp = fresh
+        } else if !isFindingFiles {
+            selectedApp   = nil
+            relatedFiles  = []
+            excluded      = []
+            preflightIssues = []
+            advisoryWarnings = []
+            vendorUninstallerURL = nil
         }
     }
 
@@ -477,10 +517,13 @@ class AppUninstaller: ObservableObject {
         for item in bundles {
             let name = item.deletingPathExtension().lastPathComponent
             var bundleID = "com.\(name.lowercased().replacingOccurrences(of: " ", with: "."))"
+            var altNames: [String] = []
             let plist = item.appendingPathComponent("Contents/Info.plist")
             if let data = try? Data(contentsOf: plist),
-               let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
-               let bid = dict["CFBundleIdentifier"] as? String, !bid.isEmpty { bundleID = bid }
+               let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] {
+                if let bid = dict["CFBundleIdentifier"] as? String, !bid.isEmpty { bundleID = bid }
+                altNames = ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"].compactMap { dict[$0] as? String }
+            }
 
             let (realPath, isTranslocated) = FileProbe.resolveTranslocation(item)
             apps.append(AppBundle(
@@ -490,7 +533,8 @@ class AppUninstaller: ObservableObject {
                 bundleID:           bundleID,
                 appSize:            0,
                 isTranslocated:     isTranslocated,
-                isOnReadOnlyVolume: FileProbe.isOnReadOnlyVolume(item.path)
+                isOnReadOnlyVolume: FileProbe.isOnReadOnlyVolume(item.path),
+                alternateNames:     altNames
             ))
         }
         return apps.sorted { $0.name.lowercased() < $1.name.lowercased() }
@@ -501,9 +545,11 @@ class AppUninstaller: ObservableObject {
     /// Computes (does not publish) the pre-flight issues. The caller publishes them only if the user has
     /// not moved on to another app meanwhile — these checks run several slow commands, and assigning
     /// the result unconditionally let app A's blocker overwrite app B's state.
-    func computePreflightIssues(for app: AppBundle) async -> [PreflightIssue] {
+    /// The checks that cost nothing — including every *blocker*. They are published the moment an app is
+    /// picked, so the Uninstall button can never be pressed in the gap before the slow checks finish
+    /// (they used to be computed after `tmutil`, which can take seconds).
+    func quickPreflightIssues(for app: AppBundle) -> [PreflightIssue] {
         var issues = [PreflightIssue]()
-        let fm = FileManager.default
 
         if app.isMacGuardItself {
             issues.append(.init(
@@ -539,6 +585,14 @@ class AppUninstaller: ObservableObject {
                 title: "\(app.name) is running",
                 detail: "MacGuard will ask it to quit first. It is never force-quit — if it asks to save changes, finish that and press Uninstall again."))
         }
+
+        return issues
+    }
+
+    /// The slower, informational checks (they run external tools / read directories).
+    func computePreflightIssues(for app: AppBundle) async -> [PreflightIssue] {
+        var issues = [PreflightIssue]()
+        let fm = FileManager.default
 
         // APFS local snapshots
         let snaps = await ProcessRunner.shared.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"], timeout: 10).stdout
@@ -576,11 +630,12 @@ class AppUninstaller: ObservableObject {
     // MARK: — Deep scan
 
     func findRelatedFiles(for app: AppBundle) {
+        guard !isUninstalling else { return }       // never swap the file list out from under a running removal
         isFindingFiles       = true
         relatedFiles         = []
         excluded             = []
         advisoryWarnings     = []
-        preflightIssues      = []
+        preflightIssues      = quickPreflightIssues(for: app)      // blockers apply immediately
         vendorUninstallerURL = nil
         foundPkgIDs          = []
         statusMessage        = "Running deep scan…"
@@ -588,11 +643,17 @@ class AppUninstaller: ObservableObject {
         let gen = fileScanGeneration
         let installedIDs = Set(installedApps.map { $0.bundleID })
 
-        Task { [weak self] in
+        // A scan is several external tools (mdfind ×2, pkgutil, getconf ×2, sfltool …). Arrowing down the list
+        // used to start one complete scan per row passed over, all running at once. Now: a superseded scan is
+        // cancelled, and the first 250 ms are a debounce so merely passing over a row costs nothing.
+        leftoverScanTask?.cancel()
+        leftoverScanTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return }
             // Runs off the main actor. The old implementation was a detached task that *called back into*
             // main-actor methods for every candidate — so the recursive size walks all ran on the UI thread.
             let result = await LeftoverScanner.scan(app: app, installedBundleIDs: installedIDs)
-            guard let self = self, gen == self.fileScanGeneration else { return }   // user picked another app meanwhile
+            guard !Task.isCancelled, let self = self, gen == self.fileScanGeneration else { return }   // user picked another app meanwhile
 
             self.relatedFiles         = result.files
             self.excluded             = Set(result.files.filter { !$0.strength.selectedByDefault }.map { $0.id })
@@ -601,16 +662,18 @@ class AppUninstaller: ObservableObject {
             self.foundPkgIDs          = result.pkgIDs
             self.isFindingFiles       = false
             self.updateStatusMessage(for: app)
-            let issues = await self.computePreflightIssues(for: app)
+            let slow = await self.computePreflightIssues(for: app)
             guard gen == self.fileScanGeneration else { return }   // a newer scan owns the state now
-            self.preflightIssues = issues
+            self.preflightIssues = self.quickPreflightIssues(for: app) + slow
         }
     }
 
     private func updateStatusMessage(for app: AppBundle) {
         let deletable  = includedFiles
         let sipFiles   = relatedFiles.filter { $0.isSIPProtected }
-        let actualSave = deletable.reduce(app.appSize) { $0 + $1.spaceSaved }
+        // `app` is the copy captured when the scan started — its size is often still 0 then.
+        let appSize    = (selectedApp?.id == app.id ? selectedApp?.appSize : nil) ?? app.appSize
+        let actualSave = deletable.reduce(appSize) { $0 + $1.spaceSaved }
         let adminCnt   = deletable.filter { $0.requiresAdmin }.count
         let svcCnt     = deletable.filter { $0.isLaunchService }.count
 
@@ -631,7 +694,13 @@ class AppUninstaller: ObservableObject {
             completion(false, "❌ MacGuard cannot uninstall itself.")
             return
         }
+        // The view disables the button for these too, but the model is the last line of defence.
+        if let blocker = preflightIssues.first(where: { $0.severity == .blocker }) {
+            completion(false, "❌ \(blocker.title)\n\n\(blocker.detail)")
+            return
+        }
         isUninstalling = true
+        privacyHelpSuggested = false
 
         let targets  = includedFiles
         let skipped  = relatedFiles.filter { $0.isSIPProtected }.count
@@ -665,7 +734,9 @@ class AppUninstaller: ObservableObject {
 
             // 3. Unload the user's launch services BEFORE their plists are deleted so launchd cannot respawn them.
             //    (The old code ran `id -u` inside the root script, got 0, and tried `user/0/…`.)
-            for file in targets where file.isLaunchService && file.canDeleteWithoutAdmin {
+            // (Agents in /Library/LaunchAgents are also in the user's session: they need the same unload even
+            // though deleting their plist needs admin — they used to keep running, and respawn, until logout.)
+            for file in targets where file.isLaunchService && file.url.path.contains("/LaunchAgents/") {
                 let label = AppUninstaller.serviceLabel(of: file.url)
                 _ = await ProcessRunner.shared.run("/bin/launchctl", ["bootout", "gui/\(myUID)/\(label)"], timeout: 8)
             }
@@ -692,9 +763,11 @@ class AppUninstaller: ObservableObject {
                     targets: targets, pkgIDs: pkgIDs, home: home)
                 if FileManager.default.fileExists(atPath: appPath.path) {
                     self.isUninstalling = false
+                    self.privacyHelpSuggested = true
                     completion(false,
-                        "❌ \(app.name).app could not be deleted (the administrator prompt was cancelled or refused).\n\n" +
-                        "Nothing else was removed, so \(app.name) is exactly as it was. Quit it if it is running and try again.")
+                        "❌ \(app.name).app could not be deleted.\n\n" +
+                        "Nothing else was removed, so \(app.name) is exactly as it was.\n\n" +
+                        "• If you cancelled the password prompt, just try again.\n" + AppUninstaller.privacyHint)
                     return
                 }
             }
@@ -724,10 +797,13 @@ class AppUninstaller: ObservableObject {
 
             if appGone {
                 self.installedApps.removeAll { $0.id == app.id }
-                self.relatedFiles  = []
-                self.excluded      = []
-                self.selectedApp   = nil
-                self.statusMessage = ""
+                // Only clear the detail pane if it still shows this app — the user may have moved on.
+                if self.selectedApp?.id == app.id {
+                    self.relatedFiles  = []
+                    self.excluded      = []
+                    self.selectedApp   = nil
+                    self.statusMessage = ""
+                }
             }
 
             let names = failures.map { URL(fileURLWithPath: $0).lastPathComponent }
@@ -737,17 +813,49 @@ class AppUninstaller: ObservableObject {
                 if !self.advisoryWarnings.isEmpty { notes.append("ℹ️ Check the advisory panel for manual steps.") }
                 completion(true, "✅ \(app.name) completely removed" + (notes.isEmpty ? "" : "\n\n" + notes.joined(separator: "\n")))
             } else if !appGone {
+                self.privacyHelpSuggested = true
                 completion(false,
                     "❌ \(app.name).app could not be deleted.\n\n" +
-                    "It may still be running. Quit it (or Force Kill it in Activity Monitor) and try again.")
+                    "• It may still be running — quit it (or Force Kill it in Activity Monitor) and try again.\n" +
+                    AppUninstaller.privacyHint)
             } else {
+                self.privacyHelpSuggested = true
                 let list = Array(Set(names)).sorted().prefix(6).joined(separator: "\n• ")
-                completion(false, "⚠️ \(app.name) removed but \(names.count) file(s) could not be deleted:\n\n• \(list)")
+                completion(false, "⚠️ \(app.name) removed but \(names.count) file(s) could not be deleted:\n\n• \(list)\n\n" +
+                                  AppUninstaller.privacyHint)
             }
         }
     }
 
     // MARK: — Uninstall helpers
+
+    /// Launches the app's own uninstaller. A `.sh` script handed to `NSWorkspace.open` just opens in whatever
+    /// editor is registered for shell scripts (Xcode, TextEdit …) — it was never actually run; Terminal does.
+    static func runVendorUninstaller(_ url: URL) {
+        if url.pathExtension.lowercased() == "sh" {
+            let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+            if FileManager.default.fileExists(atPath: terminal.path) {
+                NSWorkspace.shared.open([url], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+                return
+            }
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    enum PrivacyPane { case appManagement, fullDiskAccess }
+
+    static func openPrivacySettings(_ pane: PrivacyPane) {
+        let anchor = pane == .appManagement ? "Privacy_AppBundles" : "Privacy_AllFiles"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// The usual reason a delete is refused on macOS 13+ even with the right owner or a password: privacy
+    /// protection of other apps' bundles and data. (Previously reported as "it may still be running".)
+    nonisolated static let privacyHint =
+        "• macOS may be blocking MacGuard from modifying other apps: allow it under System Settings ▸ " +
+        "Privacy & Security ▸ App Management and Full Disk Access, then quit and reopen MacGuard."
 
     nonisolated private static func serviceLabel(of plist: URL) -> String {
         if let dict = NSDictionary(contentsOf: plist), let label = dict["Label"] as? String, !label.isEmpty {

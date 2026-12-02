@@ -106,6 +106,9 @@ enum CleanupRules {
         case .largeMedia: score += 20
         case .appData:    score += 10
         case .userFile:   score += 15
+        case .developer:  score += path.contains("DerivedData") || path.contains("_cacache") ? 58 : 45
+        case .cookies:    score += 20
+        case .backup:     score += 5
         case .unknown:    score += 10
         }
 

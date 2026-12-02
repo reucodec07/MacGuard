@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @State private var confirmAutoKill = false
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var notifier = NotificationManager.shared
     @ObservedObject private var loginItem = LoginItemManager.shared
 
     var body: some View {
@@ -41,16 +43,29 @@ struct SettingsView: View {
         .onAppear {
             settings.loadAPIKeyIfNeeded()
             loginItem.checkStatus()
+            notifier.checkPermission()
+        }
+        // Coming back from System Settings (where notification permission or the login item may have been
+        // changed): re-read both, otherwise the switches keep showing the old state until the app restarts.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            notifier.checkPermission()
+            loginItem.checkStatus()
         }
     }
 
     private var autoKillSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
-                Toggle("", isOn: $settings.autoKillEnabled)
+                Toggle("", isOn: Binding(
+                    get: { settings.autoKillEnabled },
+                    set: { wantsOn in
+                        // Turning it OFF is immediate; turning it ON asks first (it ends processes by itself).
+                        if wantsOn { confirmAutoKill = true } else { settings.autoKillEnabled = false }
+                    }))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .accessibilityLabel("Automatically kill runaway processes")
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Automatically kill processes exceeding CPU threshold")
@@ -87,6 +102,12 @@ struct SettingsView: View {
                 )
             }
         }
+        .confirmationDialog("Turn on auto-kill?", isPresented: $confirmAutoKill, titleVisibility: .visible) {
+            Button("Turn On", role: .destructive) { settings.autoKillEnabled = true }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("MacGuard will quit any of your processes that stay above \(Int(settings.autoKillThreshold))% CPU for three checks in a row. Unsaved work in them can be lost.")
+        }
     }
 
     private var notificationsSection: some View {
@@ -113,8 +134,28 @@ struct SettingsView: View {
             ))
             .font(.system(size: 13, weight: .medium))
 
+            if notifier.permissionDenied {
+                BannerView(
+                    title: "Notifications are blocked for MacGuard",
+                    subtitle: "Allow MacGuard in System Settings ▸ Notifications, then switch alerts on again.",
+                    style: .warning,
+                    actionLabel: "Open Settings",
+                    action: {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+                    }
+                )
+            }
+
             if settings.notificationsEnabled {
                 VStack(alignment: .leading, spacing: 16) {
+                    Button {
+                        NotificationManager.shared.sendTestNotification()
+                    } label: {
+                        Label("Send a test alert", systemImage: "bell.badge")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
                     sliderRow(
                         title: "CPU Alert Threshold",
                         valueText: "\(Int(settings.cpuAlertThreshold))%"

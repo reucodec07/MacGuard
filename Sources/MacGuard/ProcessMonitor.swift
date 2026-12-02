@@ -46,7 +46,14 @@ final class ProcessMonitor: ObservableObject {
     @Published var systemMemoryHistory: [Double] = []
 
     /// Set after a Quit / Force Kill attempt so the UI can tell the user what happened.
-    @Published var actionMessage: String?
+    /// Result of the last Quit / Force Kill, for the view to toast. A typed value instead of a string the
+    /// view had to sniff for "Couldn…" — "already exited" used to show up as a green success.
+    struct ActionNotice: Equatable {
+        enum Kind { case success, info, error }
+        let kind: Kind
+        let text: String
+    }
+    @Published var actionNotice: ActionNotice?
 
     /// Non-nil while the process list cannot be read (e.g. `ps` could not run), so the UI can say
     /// so instead of showing an empty monitor forever.
@@ -249,7 +256,7 @@ final class ProcessMonitor: ObservableObject {
                 path:       row.command,
                 cpuPercent: smoothed,
                 rawCPU:     rawCPU,
-                memoryMB:   row.rssKB / 1024.0,
+                memoryMB:   ProcessMonitor.footprintMB(pid: row.pid) ?? row.rssKB / 1024.0,
                 threads:    threads,
                 uid:        row.uid,
                 user:       userName(for: row.uid)
@@ -334,6 +341,8 @@ final class ProcessMonitor: ObservableObject {
             lastTicks = ticks
         }
         snap.memoryUsedBytes = ProcessMonitor.readUsedMemory() ?? 0
+        var load = [Double](repeating: 0, count: 3)
+        if getloadavg(&load, 3) == 3 { snap.load1 = load[0]; snap.load5 = load[1]; snap.load15 = load[2] }
         return snap
     }
 
@@ -377,6 +386,19 @@ final class ProcessMonitor: ObservableObject {
         return length > 0 ? String(cString: buffer) : nil
     }
 
+    /// A process's memory the way Activity Monitor's "Memory" column counts it (physical footprint: resident
+    /// pages + compressed + swapped-out private memory). `ps`'s RSS ignores compression and double-counts
+    /// shared pages, so the two columns disagreed wildly. Only available for the user's own processes;
+    /// others fall back to RSS.
+    private static func footprintMB(pid: Int32) -> Double? {
+        var usage = rusage_info_current()
+        let ok = withUnsafeMutablePointer(to: &usage) { ptr -> Bool in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0) == 0 }
+        }
+        guard ok, usage.ri_phys_footprint > 0 else { return nil }
+        return Double(usage.ri_phys_footprint) / 1_048_576.0
+    }
+
     private static func threadCount(pid: Int32) -> Int? {
         var info = proc_taskinfo()
         let size = Int32(MemoryLayout<proc_taskinfo>.stride)
@@ -398,38 +420,38 @@ final class ProcessMonitor: ObservableObject {
     // MARK: - Manual actions
 
     @discardableResult
-    func quitProcess(_ p: AppProcess) -> Bool { send(SIGTERM, to: p, verb: "Quit") }
+    func quitProcess(_ p: AppProcess) -> Bool { send(SIGTERM, to: p, done: "Asked \(p.name) to quit") }
 
     @discardableResult
-    func forceKillProcess(_ p: AppProcess) -> Bool { send(SIGKILL, to: p, verb: "Force-killed") }
+    func forceKillProcess(_ p: AppProcess) -> Bool { send(SIGKILL, to: p, done: "Force-killed \(p.name)") }
 
-    private func send(_ signal: Int32, to p: AppProcess, verb: String) -> Bool {
+    private func send(_ signal: Int32, to p: AppProcess, done: String) -> Bool {
         guard KillGuard.canSignal(pid: p.pid, ownPID: getpid()) else {
-            actionMessage = "MacGuard won't signal \(p.name) (PID \(p.pid))."
+            actionNotice = .init(kind: .error, text: "MacGuard won't signal \(p.name) (PID \(p.pid)).")
             return false
         }
         // The list may be seconds old. If the process exited and macOS reused its PID for something
         // else of yours, signalling it would hit the wrong process — verify it is still the same program.
         if let current = ProcessMonitor.currentExecutablePath(pid: p.pid),
            (current as NSString).lastPathComponent != p.name {
-            actionMessage = "\(p.name) has already exited — PID \(p.pid) now belongs to another process, so nothing was signalled."
+            actionNotice = .init(kind: .info, text: "\(p.name) has already exited — PID \(p.pid) now belongs to another process, so nothing was signalled.")
             refresh()
             return false
         }
         if Darwin.kill(p.pid, 0) != 0 && errno == ESRCH {
-            actionMessage = "\(p.name) has already exited."
+            actionNotice = .init(kind: .info, text: "\(p.name) has already exited.")
             refresh()
             return false
         }
         if Darwin.kill(p.pid, signal) == 0 {
-            actionMessage = "\(verb) \(p.name)"
+            actionNotice = .init(kind: .success, text: done)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.refresh() }
             return true
         }
         let reason = errno == EPERM
             ? "it belongs to \(p.user) — only your own processes can be signalled"
             : String(cString: strerror(errno))
-        actionMessage = "Couldn't stop \(p.name): \(reason)."
+        actionNotice = .init(kind: .error, text: "Couldn't stop \(p.name): \(reason).")
         return false
     }
 }
